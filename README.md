@@ -98,3 +98,6 @@ python packaging/android/build.py --debug-key
 ## 版权
 
 CLANNAD © VISUAL ARTS / Key。本仓库只含补丁与文字结论，不含游戏本体或官方素材。
+
+补充事实：上游 `MuRongxin/CLANNAD-remake` 当前**没有声明开源许可证**（仓库根目录无 `LICENSE`，
+`Cargo.toml` 也没有 `license` 字段）。本补丁是对其源码的衍生修改，分发前请自行确认授权范围。
