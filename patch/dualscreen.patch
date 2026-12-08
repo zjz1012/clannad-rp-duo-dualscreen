@@ -1,0 +1,1219 @@
+diff --git a/build.rs b/build.rs
+index 316d780..2e8689d 100644
+--- a/build.rs
++++ b/build.rs
+@@ -5,6 +5,17 @@ use std::{
+     process::Command,
+ };
+ 
++/// 去掉 Windows `canonicalize()` 会加上的 `\\?\` 逐字前缀。
++///
++/// 只在需要「和拼接路径可比」的场合使用；`incbin` 那边保留原样更安全
++/// （逐字前缀能让 llvm 绕开 MAX_PATH）。其他平台本就是原样返回。
++fn plain_path(path: &Path) -> PathBuf {
++    match path.to_string_lossy().strip_prefix(r"\\?\") {
++        Some(rest) => PathBuf::from(rest),
++        None => path.to_path_buf(),
++    }
++}
++
+ /// Keep native Linux asset bytes out of Rust/LLVM's constant evaluator.
+ /// They remain read-only data in the executable, with the same slice API.
+ struct EmbeddedBytes {
+@@ -69,7 +80,14 @@ impl EmbeddedBytes {
+     fn finish(mut self) {
+         if self.android {
+             let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+-            let paths: Vec<_> = self.files.iter().map(|p| p.to_str().unwrap()).collect();
++            // 写成拼接路径的样子，别把 `\\?\` 交出去：`packaging/android/build.py`
++            // 会拿这些路径和 `ROOT / "assets/audio"` 比 parents，前缀不一致时
++            // 比较永远为假，「原版音频不得进包」这条检查会静默失效。
++            let paths: Vec<String> = self
++                .files
++                .iter()
++                .map(|p| plain_path(p).to_string_lossy().into_owned())
++                .collect();
+             fs::write(out.join("android-assets.txt"), paths.join("\n")).unwrap();
+             // APK banks may losslessly encode PNGs as WebP. HD packs bind to
+             // the original PNG hash, not to that transport encoding.
+@@ -85,7 +103,10 @@ impl EmbeddedBytes {
+             let mut hashes = String::from("&[\n");
+             let mut digests = HashMap::new();
+             for (source, path) in &self.art_sources {
+-                let name = source.strip_prefix(&root).unwrap().to_str().unwrap();
++                // `root` 是 canonicalize 过的；Windows 上它会带上 `\\?\` 前缀，
++                // 而章节美术的 source 来自未规范化拼接。两边都规范化再比。
++                let canonical = source.canonicalize().unwrap_or_else(|_| source.clone());
++                let name = canonical.strip_prefix(&root).unwrap().to_str().unwrap();
+                 let hash = digests.entry(path).or_insert_with(||
+                     format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
+                 hashes.push_str(&format!("({name:?}, {hash:?}),\n"));
+diff --git a/packaging/android/GameActivity.java b/packaging/android/GameActivity.java
+index fabca70..994acd3 100644
+--- a/packaging/android/GameActivity.java
++++ b/packaging/android/GameActivity.java
+@@ -8,6 +8,8 @@ import android.os.Build;
+ import android.os.Bundle;
+ import android.os.Process;
+ import android.view.DisplayCutout;
++import android.view.InputDevice;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.Window;
+ import android.view.WindowInsets;
+@@ -27,6 +29,12 @@ public final class GameActivity extends NativeActivity {
+     static native void closeHdZip(long archive);
+     static native void selectOriginalDirectory(String tree, boolean accelerate);
+     static native byte[] openingPortrait();
++    /** 下屏点击回传。语义指令由 Rust 侧解析并复用手柄/触屏的 Action 通路。 */
++    static native void subscreenCommand(String command);
++    private final Subscreen subscreen = new Subscreen(this);
++    /** Rust 每帧推来的面板快照。 */
++    public void updateSubscreen(String panel) { subscreen.update(panel); }
++    void subscreenTap(String command) { subscreenCommand(command); }
+     private final OriginalAudio originalAudio = new OriginalAudio(this);
+     public String openingAudioTool() { return getApplicationInfo().nativeLibraryDir + "/libclannad_op_audio.so"; }
+     public String listOriginalResources(String uri, boolean artwork) throws Exception { return originalAudio.list(uri, artwork); }
+@@ -101,6 +109,7 @@ public final class GameActivity extends NativeActivity {
+         });
+         window.getDecorView().requestApplyInsets();
+         window.getDecorView().post(this::enterFullscreen);
++        subscreen.start();
+     }
+ 
+     private void enterFullscreen() {
+@@ -130,10 +139,48 @@ public final class GameActivity extends NativeActivity {
+         requestBack();
+     }
+ 
++    /**
++     * 手柄摇杆 / 十字键在 Android 上是 {@link MotionEvent}，而 winit 的安卓后端
++     * 把所有 MotionEvent 一律转成 Touch。落到 Rust 侧就是「点了一下屏幕」，
++     * 表现为玩家没碰屏幕、剧情自己往下走。这里在进入 NativeActivity 之前拦掉。
++     *
++     * <p>按键（KeyEvent）不走这条路，所以不会影响手柄按键绑定。
++     * 首次遇到某类 source 时打一条日志：真机上确认这台机器的摇杆到底上报成什么。
++     */
++    @Override
++    public boolean dispatchGenericMotionEvent(MotionEvent event) {
++        int source = event.getSource();
++        boolean joystick = (source & InputDevice.SOURCE_CLASS_JOYSTICK) != 0;
++        boolean dpad = (source & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
++        if (joystick || dpad) {
++            if (seenMotionSources.add(source)) {
++                android.util.Log.i("CLANNAD_INPUT",
++                    "swallowed gamepad motion source=0x" + Integer.toHexString(source));
++            }
++            return true;
++        }
++        return super.dispatchGenericMotionEvent(event);
++    }
++
++    @Override
++    protected void onPause() {
++        subscreen.suspend();
++        super.onPause();
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        subscreen.resume();
++    }
++
++    private final java.util.Set<Integer> seenMotionSources = new java.util.HashSet<>();
++
+     @Override
+     protected void onDestroy() {
+         // Wake winit before NativeActivity waits for the Rust thread to return.
+         requestExit();
++        subscreen.stop();
+         originalAudio.close();
+         hdArtwork.close();
+         super.onDestroy();
+diff --git a/packaging/android/Subscreen.java b/packaging/android/Subscreen.java
+new file mode 100644
+index 0000000..5ae9316
+--- /dev/null
++++ b/packaging/android/Subscreen.java
+@@ -0,0 +1,513 @@
++package org.springhill.clannadremake;
++
++import android.app.Presentation;
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.RectF;
++import android.graphics.Typeface;
++import android.graphics.drawable.ColorDrawable;
++import android.hardware.display.DisplayManager;
++import android.os.Bundle;
++import android.text.Layout;
++import android.text.SpannableString;
++import android.text.StaticLayout;
++import android.text.TextPaint;
++import android.text.style.ForegroundColorSpan;
++import android.util.Log;
++import android.view.Display;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.WindowManager;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * 下屏：一块只负责「读」的屏幕。
++ *
++ * <p>架构上刻意什么都不做——不参与剧情推进、不持有游戏状态，只把 Rust 每帧推来的
++ * 一份 JSON 画出来，再把点击翻成一个语义指令送回去。这样即使副屏挂了，
++ * 上屏的游戏逻辑也完全不受影响。
++ *
++ * <p>窗口必须带 {@link WindowManager.LayoutParams#FLAG_NOT_FOCUSABLE}：
++ * NativeActivity 一旦失去焦点，winit 会把 surface 当成 occluded 停止出帧，
++ * 副屏反而把主屏弄黑。
++ */
++final class Subscreen implements DisplayManager.DisplayListener {
++    private static final String TAG = "CLANNAD_SUBSCREEN";
++
++    private final GameActivity activity;
++    /**
++     * 构造期【不能】取系统服务。
++     *
++     * <p>{@code GameActivity} 把它当字段初始化，而字段初始化发生在
++     * {@code newInstance()} 里，早于 {@code onCreate()}；那时 Activity 还没挂上
++     * base context，{@code getSystemService} 直接抛
++     * {@code IllegalStateException: System services not available to Activities before onCreate()}。
++     * 所以这里保持 null，等 {@link #start()}（在 onCreate 内调用）再取。
++     */
++    private DisplayManager manager;
++    private Presentation presentation;
++    private PanelView view;
++    private int attachedDisplay = Display.INVALID_DISPLAY;
++    private String latest = "{}";
++    /** 已有一帧在排队等 UI 线程处理，期间不再重复投递。 */
++    private boolean pending;
++
++    Subscreen(GameActivity activity) {
++        this.activity = activity;
++    }
++
++    void start() {
++        trace("start()");
++        if (manager == null) {
++            manager = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
++        }
++        if (manager == null) {
++            Log.w(TAG, "no DisplayManager: subscreen disabled");
++            return;
++        }
++        manager.registerDisplayListener(this, null);
++        activity.getWindow().getDecorView().post(this::attach);
++    }
++
++    /** 诊断用：Debug 期必须能证明「代码跑到了」，不能靠推断。 */
++    private static void trace(String message) {
++        Log.e(TAG, message);
++    }
++
++    void stop() {
++        if (manager != null) manager.unregisterDisplayListener(this);
++        dismiss();
++    }
++
++    /**
++     * 主屏退到后台时收掉副屏窗口。
++     *
++     * <p>实测（Retroid Pocket Duo Lite Plus / Android 16）只靠 Activity 生命周期
++     * 不会自动隐藏 Presentation：按 HOME 回桌面后，副屏仍停在最后一帧上，
++     * 截图与退后台前逐字节相同。所以在 onPause 显式 dismiss，onResume 再挂回去。
++     */
++    void suspend() {
++        dismiss();
++    }
++
++    /** 回到前台重新挂载。onCreate 尚未跑过 start() 时静默跳过。 */
++    void resume() {
++        if (manager == null) return;
++        activity.getWindow().getDecorView().post(this::attach);
++    }
++
++    /** Rust 侧 {@code updateSubscreen} 的落点。可能来自任意线程，20 Hz。 */
++    void update(String json) {
++        if (json == null || json.isEmpty()) return;
++        // 合并：payload 一定是最新的一份，但投递按「有活没干完就不重复排」。
++        // 20 Hz 在低端 SoC 上会让 UI 线程的 MessageQueue 积压出可见延迟。
++        synchronized (this) {
++            latest = json;
++            if (pending) return;
++            pending = true;
++        }
++        activity.runOnUiThread(this::flush);
++    }
++
++    /** 取走最新 payload 并交给视图。仅在 UI 线程执行。 */
++    private void flush() {
++        String payload;
++        synchronized (this) {
++            payload = latest;
++            pending = false;
++        }
++        if (view != null) view.apply(payload);
++    }
++
++    private void attach() {
++        if (manager == null) return;
++        // 双屏设备上副屏通常以 PRESENTATION 类别上报；个别机型只把它列在
++        // 普通 display 里，所以两类都扫一遍，取第一个非主屏。
++        Display[] byCategory = manager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
++        Display[] all = manager.getDisplays();
++        trace("attach: category=" + (byCategory == null ? -1 : byCategory.length)
++            + " all=" + (all == null ? -1 : all.length));
++        Display target = pickDisplay(byCategory);
++        if (target == null) target = pickDisplay(all);
++        if (target == null || target.getDisplayId() == attachedDisplay) {
++            trace("attach: no target (already=" + attachedDisplay + ")");
++            return;
++        }
++        trace("attach: target display " + target.getDisplayId());
++        dismiss();
++        try {
++            PanelView panel = new PanelView(activity);
++            Presentation next = new Presentation(activity, target);
++            next.getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
++            next.getWindow().setBackgroundDrawable(new ColorDrawable(0xFF0A1424));
++            next.setContentView(panel);
++            view = panel;
++            next.show();
++            presentation = next;
++            attachedDisplay = target.getDisplayId();
++            // 副屏可能晚于第一帧才被上报，此刻手里攒着最后一次面板，先喂进去
++            // 再等 Rust 的下一次推送，别让玩家先看到一屏底色。
++            flush();
++            trace("attached to display " + attachedDisplay);
++        } catch (RuntimeException error) {
++            // 单屏设备、或厂商禁止创建 presentation：直接放弃，不影响主屏。
++            Log.e(TAG, "presentation failed: " + error, error);
++        }
++    }
++
++    private static Display pickDisplay(Display[] displays) {
++        if (displays == null) return null;
++        for (Display display : displays) {
++            if (display.getDisplayId() != Display.DEFAULT_DISPLAY && display.isValid()) return display;
++        }
++        return null;
++    }
++
++    private void dismiss() {
++        if (presentation != null) {
++            try {
++                presentation.dismiss();
++            } catch (RuntimeException ignored) {
++                // 窗口已经随 Activity 一起消失
++            }
++        }
++        presentation = null;
++        view = null;
++        attachedDisplay = Display.INVALID_DISPLAY;
++    }
++
++    @Override
++    public void onDisplayAdded(int displayId) {
++        activity.getWindow().getDecorView().post(this::attach);
++    }
++
++    @Override
++    public void onDisplayRemoved(int displayId) {
++        if (displayId == attachedDisplay) dismiss();
++    }
++
++    @Override
++    public void onDisplayChanged(int displayId) {
++        if (displayId == attachedDisplay && view != null) view.invalidate();
++    }
++
++    /** 副屏上的绘制与点击。所有尺寸都从屏幕短边推出来，适配不同副屏分辨率。 */
++    private static final class PanelView extends View {
++        private static final int BACKDROP = 0xFF0A1424;
++        private static final int INK = 0xFFF2F6FE;
++        private static final int UNREAD = 0xFF7C8FA8;
++        private static final int SPEAKER = 0xFFDFEBFF;
++        private static final int ACCENT = 0xFFB3D1F7;
++        private static final int PANEL = 0xFF152238;
++        private static final int DIM = 0xFF8FA6C0;
++
++        private final GameActivity activity;
++        private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++        private final TextPaint label = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint rule = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final RectF body = new RectF();
++        private final List<RectF> rows = new ArrayList<>();
++        private final List<String> choices = new ArrayList<>();
++
++        private String mode = "idle";
++        private String speaker = "";
++        private String content = "";
++        private int reveal;
++        private int total;
++        private int selected = -1;
++        /** 手指当前按下（尚未抬起确认）的选项行，-1 表示没有。 */
++        private int pressIndex = -1;
++        private String date = "";
++        private String line = "";
++        private boolean skipping;
++        private boolean automatic;
++        private String notice = "等待游戏画面";
++        /** 正文排版缓存：只有内容、可见字数、宽度或字号变化时才重建。 */
++        private StaticLayout layout;
++        private int layoutReveal = -1;
++        private int layoutWidth = -1;
++        private float layoutSize;
++        private String layoutText = "";
++
++        PanelView(GameActivity context) {
++            super(context);
++            this.activity = context;
++            setBackgroundColor(BACKDROP);
++            setClickable(true);
++            text.setColor(INK);
++            text.setTypeface(Typeface.create("serif", Typeface.NORMAL));
++            label.setColor(DIM);
++            label.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++            fill.setStyle(Paint.Style.FILL);
++            rule.setStyle(Paint.Style.FILL);
++            rule.setColor(ACCENT);
++        }
++
++        /** 解析 Rust 推来的面板。字段名与 {@code dualscreen::Panel} 的 serde 重命名一一对应。 */
++        void apply(String json) {
++            try {
++                JSONObject panel = new JSONObject(json);
++                mode = panel.optString("m", "idle");
++                speaker = panel.optString("spk", "");
++                content = panel.optString("txt", "");
++                reveal = panel.optInt("rv", 0);
++                total = panel.optInt("tt", 0);
++                selected = panel.has("sel") && !panel.isNull("sel") ? panel.optInt("sel", -1) : -1;
++                date = panel.optString("dt", "");
++                line = panel.optString("ln", "");
++                skipping = panel.optBoolean("sk", false);
++                automatic = panel.optBoolean("au", false);
++                choices.clear();
++                JSONArray list = panel.optJSONArray("ch");
++                if (list != null) {
++                    for (int i = 0; i < list.length(); i++) choices.add(list.optString(i, ""));
++                }
++                if (!"choice".equals(mode)) pressIndex = -1;
++                notice = noticeFor(mode);
++            } catch (Exception error) {
++                // 坏面板宁可保留上一帧，也不要把副屏刷成空白。
++                Log.w(TAG, "bad panel: " + error);
++                return;
++            }
++            invalidate();
++        }
++
++        private static String noticeFor(String mode) {
++            if ("title".equals(mode)) return "CLANNAD";
++            if ("menu".equals(mode)) return "上屏打开了面板";
++            if ("idle".equals(mode)) return "正在准备剧情";
++            return "";
++        }
++
++        private float unit() {
++            return Math.min(getWidth(), getHeight()) / 480f;
++        }
++
++        @Override
++        protected void onDraw(Canvas canvas) {
++            int width = getWidth();
++            int height = getHeight();
++            if (width == 0 || height == 0) return;
++            float u = unit();
++            float margin = 22f * u;
++
++            if (!"story".equals(mode) && !"choice".equals(mode)) {
++                // 选项矩形必须一起清掉：留着上一帧的命中区，切到面板后再点
++                // 会命中已经不在屏幕上的那几行。
++                rows.clear();
++                drawNotice(canvas, width, height, u);
++                return;
++            }
++
++            float titleSize = 21f * u;
++            float bodySize = 27f * u;
++            float lineHeight = bodySize * 1.52f;
++
++            if (!speaker.isEmpty()) {
++                label.setTextSize(titleSize);
++                label.setColor(SPEAKER);
++                float top = margin + titleSize;
++                canvas.drawRect(new RectF(margin, top - titleSize * 0.92f, margin + 3f * u, top + titleSize * 0.32f), rule);
++                canvas.drawText(speaker, margin + 11f * u, top, label);
++            }
++
++            float bodyTop = margin + titleSize * 2.1f;
++            rows.clear();
++            float choicesHeight = choices.isEmpty() ? 0f : (choices.size() * rowHeight(u) + 10f * u);
++            body.set(margin, bodyTop, width - margin, height - margin - choicesHeight - 46f * u);
++            drawBody(canvas, u, bodySize, lineHeight);
++
++            if (!choices.isEmpty()) {
++                drawChoices(canvas, width, u, height - margin - 46f * u);
++            }
++            drawFooter(canvas, width, height, u);
++        }
++
++        private void drawBody(Canvas canvas, float u, float size, float lineHeight) {
++            if (content.isEmpty() || body.height() < lineHeight * 0.6f) return;
++            int width = (int) body.width();
++            int shown = offsetForGraphemes(reveal);
++            // 打字机期间每帧都变，但玩家停下来阅读时 reveal 连续几百帧不变。
++            // 那时重建 StaticLayout 纯属给低端 SoC 制造 GC 压力。
++            if (layout == null || shown != layoutReveal || width != layoutWidth
++                    || size != layoutSize || !content.equals(layoutText)) {
++                text.setTextSize(size);
++                SpannableString span = new SpannableString(content);
++                span.setSpan(new ForegroundColorSpan(INK), 0, shown, SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
++                span.setSpan(new ForegroundColorSpan(UNREAD), shown, content.length(), SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
++                layout = StaticLayout.Builder
++                        .obtain(span, 0, span.length(), text, width)
++                        .setLineSpacing(0f, lineHeight / size)
++                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
++                        .setIncludePad(false)
++                        .build();
++                layoutReveal = shown;
++                layoutWidth = width;
++                layoutSize = size;
++                layoutText = content;
++            }
++            canvas.save();
++            canvas.translate(body.left, body.top);
++            float needed = layout.getHeight();
++            canvas.translate(0f, Math.max(0f, body.height() - needed));
++            layout.draw(canvas);
++            canvas.restore();
++        }
++
++        /**
++         * 把 grapheme 计数换成 UTF-16 偏移。
++         *
++         * Rust 的 {@code reveal} 是 grapheme 数（`text.graphemes(true).take(n)`）。
++         * 直接当 code point 用会在含组合字符的日文上超前露字——半角假名的浊点、
++         * 变体选择符都会让 1 grapheme 占 2 个 code point。切在组合字符中间时
++         * SpannableString 还会渲染出孤立的重音符。
++         */
++        private int offsetForGraphemes(int count) {
++            if (count <= 0 || content.isEmpty()) return 0;
++            java.text.BreakIterator boundary = java.text.BreakIterator.getCharacterInstance();
++            boundary.setText(content);
++            int offset = boundary.first();
++            for (int i = 0; i < count; i++) {
++                int next = boundary.next();
++                if (next == java.text.BreakIterator.DONE) return content.length();
++                offset = next;
++            }
++            return offset;
++        }
++
++        private float rowHeight(float u) {
++            return Math.max(38f * u, text.getTextSize() * 1.9f);
++        }
++
++        private void drawChoices(Canvas canvas, int width, float u, float bottom) {
++            float height = rowHeight(u);
++            float gap = 10f * u;
++            float top = bottom - choices.size() * (height + gap) + gap;
++            float left = 18f * u;
++            float right = width - 18f * u;
++            for (int i = 0; i < choices.size(); i++) {
++                float y = top + i * (height + gap);
++                RectF box = new RectF(left, y, right, y + height);
++                rows.add(box);
++                boolean active = i == selected || i == pressIndex;
++                fill.setColor(active ? 0xFF22405F : PANEL);
++                canvas.drawRoundRect(box, 7f * u, 7f * u, fill);
++                if (active) {
++                    canvas.drawRect(new RectF(box.left, box.top + 6f * u, box.left + 3f * u, box.bottom - 6f * u), rule);
++                }
++                label.setTextSize(19f * u);
++                label.setColor(active ? INK : DIM);
++                float baseline = box.centerY() - (label.descent() + label.ascent()) * 0.5f;
++                String value = ellipsize(choices.get(i), label, box.width() - 26f * u);
++                canvas.drawText(value, box.left + 14f * u, baseline, label);
++            }
++        }
++
++        private void drawFooter(Canvas canvas, int width, int height, float u) {
++            float y = height - 26f * u;
++            label.setTextSize(14f * u);
++            label.setColor(DIM);
++            String status = "";
++            if (skipping) status = "快进";
++            else if (automatic) status = "自动";
++            if (!date.isEmpty()) {
++                status = status.isEmpty() ? date : status + "  ·  " + date;
++            }
++            if (!status.isEmpty()) canvas.drawText(status, 22f * u, y, label);
++
++            if (total > 0) {
++                float barLeft = width * 0.42f;
++                float barRight = width - 22f * u;
++                float done = Math.min(1f, reveal / (float) total);
++                fill.setColor(0xFF223349);
++                canvas.drawRect(new RectF(barLeft, y - 8f * u, barRight, y - 6f * u), fill);
++                fill.setColor(ACCENT);
++                canvas.drawRect(new RectF(barLeft, y - 8f * u, barLeft + (barRight - barLeft) * done, y - 6f * u), fill);
++            }
++        }
++
++        private void drawNotice(Canvas canvas, int width, int height, float u) {
++            label.setTextSize(22f * u);
++            label.setColor(DIM);
++            float half = label.measureText(notice) * 0.5f;
++            canvas.drawText(notice, width * 0.5f - half, height * 0.5f, label);
++        }
++
++        private static String ellipsize(String value, Paint paint, float width) {
++            if (paint.measureText(value) <= width) return value;
++            int length = value.length();
++            while (length > 1 && paint.measureText(value, 0, length) > width - paint.measureText("…") * 2f) {
++                length--;
++            }
++            return value.substring(0, length) + "…";
++        }
++
++        @Override
++        public boolean onTouchEvent(MotionEvent event) {
++            int action = event.getActionMasked();
++            if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_DOWN
++                    && action != MotionEvent.ACTION_CANCEL) {
++                return true;
++            }
++            float x = event.getX();
++            float y = event.getY();
++            if (!"story".equals(mode) && !"choice".equals(mode)) return true;
++
++            if (action == MotionEvent.ACTION_CANCEL) {
++                if (pressIndex >= 0) {
++                    pressIndex = -1;
++                    invalidate();
++                }
++                return true;
++            }
++
++            // 找出按下/抬起时落在哪一行。行高 38u 在副屏上偏窄，手指压到相邻行
++            // 很常见，按下时先高亮、抬起时再确认，滑走可以反悔。
++            int hit = -1;
++            for (int i = 0; i < rows.size(); i++) {
++                if (rows.get(i).contains(x, y)) {
++                    hit = i;
++                    break;
++                }
++            }
++
++            if (action == MotionEvent.ACTION_DOWN) {
++                pressIndex = hit;
++                invalidate();
++                return true;
++            }
++
++            int pressed = pressIndex;
++            pressIndex = -1;
++            if (hit >= 0 && hit == pressed) {
++                invalidate();
++                activity.subscreenTap("choice:" + hit);
++                return true;
++            }
++            if (hit >= 0) {
++                // 按下与抬起在不同行：这次算滑动，不选项。
++                invalidate();
++                return true;
++            }
++            if (body.contains(x, y)) {
++                // 点在正文上：推进。是否真的推进由 Rust 判定（选项界面会忽略）。
++                invalidate();
++                activity.subscreenTap("advance");
++                return true;
++            }
++            // 底部两侧预留：左侧历史、右侧菜单。
++            invalidate();
++            if (y > getHeight() - 60f * unit()) {
++                activity.subscreenTap(x < getWidth() * 0.5f ? "history" : "menu");
++            }
++            return true;
++        }
++    }
++}
+diff --git a/packaging/android/assets.py b/packaging/android/assets.py
+index 25d3e64..e735660 100644
+--- a/packaging/android/assets.py
++++ b/packaging/android/assets.py
+@@ -10,6 +10,25 @@ import tempfile
+ BANK_LIMIT = 512 * 1024 * 1024
+ 
+ 
++def _encode_webp(path, staging):
++    """无损 WebP。优先 cwebp，Windows 上默认没有该命令，退回 Pillow（参数一一对应）。"""
++    try:
++        subprocess.run(["cwebp", "-quiet", "-lossless", "-exact", "-m", "2",
++                        "-q", "40", path, "-o", staging], check=True)
++        return
++    except FileNotFoundError:
++        pass
++    try:
++        from PIL import Image
++    except ImportError as error:
++        raise SystemExit(
++            "需要 cwebp 或 Pillow 之一来生成美术 bank：pip install pillow"
++        ) from error
++    with Image.open(path) as image:
++        image.load()
++        image.save(staging, "WEBP", lossless=True, exact=True, method=2, quality=40)
++
++
+ def lossless_art(path, cache):
+     key = sha256(path.read_bytes()).hexdigest()
+     dest = cache / (key + ".webp")
+@@ -17,8 +36,7 @@ def lossless_art(path, cache):
+         with tempfile.NamedTemporaryFile(dir=cache, delete=False) as output:
+             staging = Path(output.name)
+         try:
+-            subprocess.run(["cwebp", "-quiet", "-lossless", "-exact", "-m", "2",
+-                            "-q", "40", path, "-o", staging], check=True)
++            _encode_webp(path, staging)
+             staging.replace(dest)
+         finally:
+             staging.unlink(missing_ok=True)
+diff --git a/packaging/android/build-audio-helper.sh b/packaging/android/build-audio-helper.sh
+index b0547e4..46078f9 100755
+--- a/packaging/android/build-audio-helper.sh
++++ b/packaging/android/build-audio-helper.sh
+@@ -3,7 +3,12 @@
+ set -euo pipefail
+ out=$(mkdir -p "$1" && cd "$1" && pwd)
+ ndk=$(cd "$2" && pwd)
+-export PATH="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
++case "$(uname -s)" in
++    MINGW*|MSYS*|CYGWIN*) host=windows-x86_64 ;;
++    Darwin) host=darwin-x86_64 ;;
++    *) host=linux-x86_64 ;;
++esac
++export PATH="$ndk/toolchains/llvm/prebuilt/$host/bin:$PATH"
+ recipe=$(sha256sum "$0" | cut -d' ' -f1)-$(sha256sum "$ndk/source.properties" | cut -d' ' -f1)
+ version=8.1.4
+ archive="ffmpeg-$version.tar.xz"
+diff --git a/packaging/android/build.py b/packaging/android/build.py
+index e2d38e1..002cd55 100644
+--- a/packaging/android/build.py
++++ b/packaging/android/build.py
+@@ -24,8 +24,54 @@ RUNTIME_TEXT = (
+ )
+ 
+ 
++def host_exec(args):
++    """把 build-tools 里的命令解析成 Windows 能真正启动的形式。
++
++    `aapt2` / `zipalign` 是 PE 可执行文件，补 `.exe` 即可；`d8` / `apksigner`
++    在 Windows 上只有 `.bat`，CreateProcess 不能直接执行批处理，必须经 `cmd /c`。
++    PATH 上的 `javac` / `keytool` 不带绝对路径，原样放行。
++    """
++    if not sys.platform.startswith("win") or not args:
++        return list(args)
++    first = Path(str(args[0]))
++    if first.is_absolute() or first.parent != Path("."):
++        for suffix in (".exe", ".bat", ".cmd"):
++            candidate = first.with_name(first.name + suffix)
++            if candidate.is_file():
++                if suffix == ".exe":
++                    return [str(candidate)] + [str(a) for a in args[1:]]
++                return ["cmd", "/c", str(candidate)] + [str(a) for a in args[1:]]
++    return [str(a) for a in args]
++
++
++def exe_tool(path):
++    """给只接受路径的下游模块（icons.compile_icons）返回带扩展名的可执行文件。"""
++    path = Path(path)
++    if sys.platform.startswith("win") and not path.suffix:
++        for suffix in (".exe", ".bat", ".cmd"):
++            if Path(str(path) + suffix).is_file():
++                return Path(str(path) + suffix)
++    return path
++
++
+ def run(*args, **kwargs):
+-    return subprocess.run(args, check=True, **kwargs)
++    return subprocess.run(host_exec(args), check=True, **kwargs)
++
++
++def host_tag():
++    """NDK 只带当前主机的 prebuilt；上游写死 linux-x86_64，Windows 上会找不到 clang。"""
++    if sys.platform.startswith("win"):
++        return "windows-x86_64"
++    if sys.platform == "darwin":
++        return "darwin-x86_64"
++    return "linux-x86_64"
++
++
++def clang_exec(base):
++    """NDK 的 `bin/<triple>-clang` 在 Windows 上是 sh 脚本，真正的入口是 `.cmd`。"""
++    if sys.platform.startswith("win") and Path(str(base) + ".cmd").is_file():
++        return str(base) + ".cmd"
++    return str(base)
+ 
+ 
+ def native_library(sdk):
+@@ -33,14 +79,20 @@ def native_library(sdk):
+         ndk = Path(os.environ["ANDROID_NDK_HOME"])
+     else:
+         ndk = max((sdk / "ndk").iterdir(), key=lambda p: tuple(map(int, p.name.split("."))))
+-    tools = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+-    clang = tools / f"{TARGET}24-clang"
+-    if not clang.is_file():
+-        raise SystemExit(f"Missing Android NDK compiler: {clang}")
+-    env = dict(os.environ, CC_aarch64_linux_android=str(clang),
+-               CXX_aarch64_linux_android=str(clang) + "++",
+-               AR_aarch64_linux_android=str(tools / "llvm-ar"),
+-               CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(clang))
++    tools = ndk / "toolchains/llvm/prebuilt" / host_tag() / "bin"
++    raw_clang = tools / f"{TARGET}24-clang"
++    if not raw_clang.is_file():
++        raise SystemExit(f"Missing Android NDK compiler: {raw_clang}")
++    # Windows 上 `++` 要加在 `.cmd` 之前，不能直接拼在末尾。
++    clang = clang_exec(raw_clang)
++    clangxx = clang_exec(raw_clang.with_name(raw_clang.name + "++"))
++    llvm_ar = tools / "llvm-ar"
++    if not llvm_ar.is_file() and Path(str(llvm_ar) + ".exe").is_file():
++        llvm_ar = Path(str(llvm_ar) + ".exe")
++    env = dict(os.environ, CC_aarch64_linux_android=clang,
++               CXX_aarch64_linux_android=clangxx,
++               AR_aarch64_linux_android=str(llvm_ar),
++               CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=clang)
+     cmd = ["cargo", "rustc", "--lib", "--crate-type", "cdylib", "--profile", "android",
+            "--locked", "--target", TARGET, "--message-format=json-render-diagnostics",
+            "--", "-C", "link-arg=-Wl,-z,max-page-size=16384,-z,defs",
+@@ -103,7 +155,19 @@ def main():
+     if forbidden:
+         raise RuntimeError(f"Original audio entered an APK asset bank: {forbidden[0]}")
+     helper = ROOT / "target/android-audio-helper"
+-    run("bash", ROOT / "packaging/android/build-audio-helper.sh", helper, ndk)
++    # 交叉编译 ffmpeg 需要 POSIX make，Windows 上默认没有。若设置了
++    # `CLANNAD_PREBUILT_AUDIO_HELPER`，就直接复用已编译好的 arm64 helper，
++    # 目录里必须同时有三件 LGPL 合规产物（官方 APK 的 lib/arm64-v8a 与
++    # assets/licenses/ffmpeg 下都能原样取出）。默认行为不变。
++    prebuilt = os.environ.get("CLANNAD_PREBUILT_AUDIO_HELPER")
++    if prebuilt:
++        helper = Path(prebuilt)
++        required = ("libclannad_op_audio.so", "COPYING.LGPLv2.1", "ffmpeg-8.1.4.tar.xz")
++        missing = [name for name in required if not (helper / name).is_file()]
++        if missing:
++            raise SystemExit(f"预编译音频 helper 缺少 {missing[0]}：{helper}")
++    else:
++        run("bash", ROOT / "packaging/android/build-audio-helper.sh", helper, ndk)
+ 
+     dist = ROOT / "dist"
+     dist.mkdir(exist_ok=True)
+@@ -120,7 +184,7 @@ def main():
+             *sorted(Path(__file__).parent.glob("*.java")))
+         run(tools / "d8", "--min-api", "24", "--lib", android_jar, "--output", stage,
+             *sorted(stage.rglob("*.class")))
+-        resources = compile_icons(ROOT / "assets/branding/app-icon.png", stage, tools / "aapt2")
++        resources = compile_icons(ROOT / "assets/branding/app-icon.png", stage, exe_tool(tools / "aapt2"))
+         namespace = "http://schemas.android.com/apk/res/android"
+         ET.register_namespace("android", namespace)
+         manifest = ET.parse(Path(__file__).with_name("AndroidManifest.xml"))
+diff --git a/src/dualscreen.rs b/src/dualscreen.rs
+new file mode 100644
+index 0000000..a53eac8
+--- /dev/null
++++ b/src/dualscreen.rs
+@@ -0,0 +1,166 @@
++//! 副屏面板协议。
++//!
++//! 双屏版的边界很窄：上屏（display 1）仍然由 Rust 的 wgpu 渲染器独占，
++//! 下屏（display 2）只需要「谁在说话、说了多少、下一步选什么」。
++//! 因此这里只定义一份纯数据快照，由 Java 侧的 View 绘制，不参与任何游戏逻辑。
++//!
++//! 平台无关：桌面端同样可以构造并使用（`cargo test` 覆盖序列化），
++//! 只有 `android` 子模块带 JNI。
++
++use serde::Serialize;
++
++/// 副屏当前该显示什么。
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Mode {
++    /// 还没进游戏（启动、读盘、导入原版资源）
++    #[default]
++    Idle,
++    Title,
++    Story,
++    Choice,
++    /// 存档 / 设置 / 历史 等面板
++    Menu,
++}
++
++impl Mode {
++    pub fn is_story(self) -> bool {
++        matches!(self, Mode::Story | Mode::Choice)
++    }
++}
++
++/// 副屏所需的全部状态。
++///
++/// 字段名刻意写短：这份结构每秒要跨 JNI 复制 20 次，键名也算在拷贝开销里。
++#[derive(Clone, PartialEq, Debug, Default, Serialize)]
++pub struct Panel {
++    /// 模式
++    #[serde(rename = "m")]
++    pub mode: Mode,
++    /// 说话人（已解析 `＄名前＿渚` 一类占位符）
++    #[serde(rename = "spk")]
++    pub speaker: String,
++    /// 正文（主语言，已解析占位符）
++    #[serde(rename = "txt")]
++    pub text: String,
++    /// 已显示的字符数（grapheme 计）
++    #[serde(rename = "rv")]
++    pub reveal: usize,
++    /// 正文总字符数
++    #[serde(rename = "tt")]
++    pub total: usize,
++    /// 选项文本，仅 `Mode::Choice` 非空
++    #[serde(rename = "ch")]
++    pub choices: Vec<String>,
++    /// 当前高亮的选项
++    #[serde(rename = "sel")]
++    pub selected: Option<usize>,
++    /// 游戏内日期（如 `4月16日`），尊重上游「显示日期」开关。
++    /// 不传背景资源号：`BG018` 对玩家没有意义，副屏不该显示它。
++    #[serde(rename = "dt")]
++    pub date: String,
++    /// 当前剧情节点 id。副屏靠它判断「换行了」，用来重播入场动画。
++    /// 不能拿正文比对：CLANNAD 里连续两句「……」太常见了。
++    #[serde(rename = "ln")]
++    pub line: String,
++    #[serde(rename = "sk")]
++    pub skipping: bool,
++    #[serde(rename = "au")]
++    pub automatic: bool,
++}
++
++impl Panel {
++    /// 编成单行 JSON。失败时返回空对象，副屏宁可空白也不能让游戏崩。
++    pub fn encode(&self) -> String {
++        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
++    }
++}
++
++/// 副屏可以主动拉起的两个面板。上游的 `Action` 有几十个分支，
++/// 副屏没有能力也没有必要全部覆盖，只留阅读时最常用的两个。
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Target {
++    History,
++    Pause,
++}
++
++/// 副屏回传给游戏的指令。
++///
++/// 这里刻意不复用 `ui::View`：`dualscreen` 与 `ui` 是两个模块，
++/// 让协议层反过来依赖 UI 枚举会把依赖绕成环。
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Cmd {
++    Advance,
++    Rollback,
++    Choose(usize),
++    ToggleAuto,
++    ToggleSkip,
++    Open(Target),
++}
++
++impl Cmd {
++    /// 解析副屏发来的指令。索引合法性留给主线程判定——
++    /// JNI 回调线程拿不到 `Ui`，在这里猜选项数量只会猜错。
++    pub fn parse(raw: &str) -> Option<Self> {
++        let raw = raw.trim();
++        if let Some(index) = raw.strip_prefix("choice:") {
++            return index.parse().ok().map(Cmd::Choose);
++        }
++        match raw {
++            "advance" => Some(Cmd::Advance),
++            "rollback" => Some(Cmd::Rollback),
++            "auto" => Some(Cmd::ToggleAuto),
++            "skip" => Some(Cmd::ToggleSkip),
++            "history" => Some(Cmd::Open(Target::History)),
++            "menu" => Some(Cmd::Open(Target::Pause)),
++            _ => None,
++        }
++    }
++}
++
++#[cfg(target_os = "android")]
++pub(crate) mod android {
++    use super::{Cmd, Panel};
++    use anyhow::{Context, Result};
++    use jni::objects::JValue;
++    use std::sync::Mutex;
++
++    /// 副屏指令队列。JNI 回调线程写，事件循环线程读。
++    static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
++
++    /// 把面板推给 Java 侧。调用方不关心失败——副屏是可选输出，
++    /// 一次失败不能让主线崩溃，只会让下屏停在上一帧。
++    pub(crate) fn send(panel: &Panel) -> Result<()> {
++        let payload = panel.encode();
++        crate::android_bridge::with_env(|env, activity| {
++            let value = env
++                .new_string(&payload)
++                .context("allocate subscreen payload")?;
++            env.call_method(
++                activity,
++                "updateSubscreen",
++                "(Ljava/lang/String;)V",
++                &[JValue::from(&value)],
++            )
++            .context("GameActivity.updateSubscreen")?;
++            Ok(())
++        })
++    }
++
++    pub(crate) fn push(cmd: Cmd) {
++        if let Ok(mut queue) = PENDING.lock() {
++            // 副屏连点不该积压成一次翻十页。超过 4 条就丢，跟触屏的防抖一致。
++            if queue.len() < 4 {
++                queue.push(cmd);
++            }
++        }
++        crate::runtime::wake_android();
++    }
++
++    pub(crate) fn take() -> Vec<Cmd> {
++        PENDING
++            .lock()
++            .map(|mut queue| std::mem::take(&mut *queue))
++            .unwrap_or_default()
++    }
++}
+diff --git a/src/game_modules.rs b/src/game_modules.rs
+index a222fc3..913ae4e 100644
+--- a/src/game_modules.rs
++++ b/src/game_modules.rs
+@@ -1,5 +1,6 @@
+ mod audio;
+ mod bindings;
++mod dualscreen;
+ mod fonts;
+ mod render;
+ mod settings;
+diff --git a/src/runtime.rs b/src/runtime.rs
+index a205785..fcb36d1 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -106,6 +106,9 @@ struct App {
+     active: bool,
+     #[cfg(target_os = "android")]
+     original_audio: crate::audio::documents::Gate,
++    /// 下一次允许向下屏推送的时刻。副屏 20Hz 足够，没必要每帧跨一次 JNI。
++    #[cfg(target_os = "android")]
++    dualscreen_at: Instant,
+ }
+ impl App {
+     fn new(ui: Ui, smoke: bool) -> Self {
+@@ -133,6 +136,8 @@ impl App {
+             active: false,
+             #[cfg(target_os = "android")]
+             original_audio: Default::default(),
++            #[cfg(target_os = "android")]
++            dualscreen_at: Instant::now(),
+         }
+     }
+     fn signal(&mut self, signal: Signal, events: &ActiveEventLoop) {
+@@ -534,6 +539,8 @@ impl ApplicationHandler for App {
+                     );
+                 }
+                 let frame = self.ui.frame();
++                #[cfg(target_os = "android")]
++                self.publish_dualscreen();
+                 if let Some(renderer) = &mut self.renderer {
+                     let ime_rect = self.ui.text_search_rect().map(|[x, y, w, h]| {
+                         let (scale, ox, oy) = renderer.geometry(ignore_safe_area);
+@@ -592,6 +599,46 @@ impl ApplicationHandler for App {
+     }
+ }
+ impl App {
++    /// 把这一帧的阅读状态推给下屏。失败静默：下屏是可选输出。
++    #[cfg(target_os = "android")]
++    fn publish_dualscreen(&mut self) {
++        let now = Instant::now();
++        if now < self.dualscreen_at {
++            return;
++        }
++        self.dualscreen_at = now + Duration::from_millis(50);
++        let panel = self.ui.dualscreen_panel();
++        if let Err(error) = crate::dualscreen::android::send(&panel) {
++            // 典型原因是副屏没挂上（单屏设备）。只在第一次抱怨，避免每 50ms 刷屏。
++            static REPORTED: std::sync::Once = std::sync::Once::new();
++            REPORTED.call_once(|| eprintln!("CLANNAD_SUBSCREEN_UNAVAILABLE {error:#}"));
++        }
++    }
++
++    /// 处理下屏点击。所有指令都复用手柄/触屏同一条 `Action` 通路，
++    /// 不另开一套「副屏专用」的推进逻辑——两套真相迟早会分叉。
++    #[cfg(target_os = "android")]
++    fn apply_subscreen_commands(&mut self, events: &ActiveEventLoop) {
++        use crate::dualscreen::{Cmd, Target};
++        for command in crate::dualscreen::android::take() {
++            let options = self.ui.director.choice_options().len();
++            let action = match command {
++                // 选项界面里点正文不该推进：那会把玩家的选择吞掉。
++                Cmd::Advance if options > 0 => continue,
++                Cmd::Advance => Action::Advance,
++                Cmd::Rollback => Action::Rollback,
++                Cmd::Choose(index) if index < options => Action::Choice(index),
++                Cmd::Choose(_) => continue,
++                Cmd::ToggleAuto => Action::Auto,
++                Cmd::ToggleSkip => Action::Skip,
++                Cmd::Open(Target::History) => Action::Open(View::History),
++                Cmd::Open(Target::Pause) => Action::Open(View::Pause),
++            };
++            let signal = self.ui.perform(action);
++            self.signal(signal, events);
++        }
++    }
++
+     #[cfg(target_os = "android")]
+     fn android_back(&mut self, events: &ActiveEventLoop) {
+         if !self.original_audio.ready {return;}
+@@ -853,6 +900,22 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
+     }
+ }
+ 
++/// 副屏点击的入口。运行在 Java UI 线程，只做解析和入队，
++/// 真正的状态推进留给事件循环线程，避免跨线程碰 `Ui`。
++#[cfg(target_os = "android")]
++#[unsafe(no_mangle)]
++extern "system" fn Java_org_springhill_clannadremake_GameActivity_subscreenCommand(
++    mut env: jni::JNIEnv,
++    _class: jni::objects::JClass,
++    raw: jni::objects::JString,
++) {
++    let Ok(value) = env.get_string(&raw) else { return };
++    let value: String = value.into();
++    if let Some(command) = crate::dualscreen::Cmd::parse(&value) {
++        crate::dualscreen::android::push(command);
++    }
++}
++
+ // Android synchronously waits for lifecycle acknowledgements. Keep polling while
+ // the 100k-node story and direction indexes are being prepared on a worker.
+ #[cfg(target_os = "android")]
+@@ -894,6 +957,7 @@ impl ApplicationHandler for AndroidStartup {
+             if BACK_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                 game.android_back(events);
+             }
++            game.apply_subscreen_commands(events);
+             if let Some(renderer) = &game.renderer { renderer.window.request_redraw(); }
+             return;
+         }
+diff --git a/src/ui.rs b/src/ui.rs
+index 00cc3a4..649741e 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -25,6 +25,7 @@ mod extras;
+ mod cg_gallery;
+ mod music_room;
+ mod diagnostics;
++mod dualscreen;
+ mod fonts;
+ mod history;
+ mod menu;
+diff --git a/src/ui/dualscreen.rs b/src/ui/dualscreen.rs
+new file mode 100644
+index 0000000..dd843d6
+--- /dev/null
++++ b/src/ui/dualscreen.rs
+@@ -0,0 +1,79 @@
++//! 把 `Ui` 的内部状态压成一份副屏能独立绘制的快照。
++//!
++//! 不复用 `frame()`：`Frame` 是喂给 wgpu 的绘制列表（坐标 + 颜色），
++//! 副屏要的是「文本 + 进度」，抽象层级不同，硬转只会把渲染细节漏到副屏。
++
++use super::{Ui, View};
++use crate::dualscreen::{Mode, Panel};
++use crate::fonts::FontTarget;
++use unicode_segmentation::UnicodeSegmentation;
++
++impl Ui {
++    pub(crate) fn dualscreen_panel(&self) -> Panel {
++        let node = self.engine.node();
++        let japanese = self.settings.text_mode.primary() == FontTarget::Japanese;
++        let options = self.director.choice_options();
++        let mode = match self.view {
++            View::Title => Mode::Title,
++            View::Play if options.is_empty() => Mode::Story,
++            View::Play => Mode::Choice,
++            _ => Mode::Menu,
++        };
++        if !mode.is_story() {
++            return Panel {
++                mode,
++                skipping: self.skipping,
++                automatic: self.automatic,
++                ..Panel::default()
++            };
++        }
++        let text = self.resolve_node_names(
++            node,
++            if japanese { node.japanese() } else { &node.text },
++            japanese,
++        );
++        let total = text.graphemes(true).count();
++        let reveal = if mode == Mode::Choice {
++            total
++        } else if self.director.state.effects.message_clear {
++            0
++        } else if self.complete() {
++            total
++        } else {
++            // 与 `frame()` 里的可见字数同源，副屏不会比上屏多露出一个字。
++            ((self.message_seconds() * self.speed) as usize).min(total)
++        };
++        Panel {
++            mode,
++            speaker: self.dialogue_speaker(node),
++            text,
++            reveal,
++            total,
++            choices: options
++                .iter()
++                .map(|option| {
++                    let suffix = option.level_suffix(&self.director.state.flags);
++                    let japanese_text = self
++                        .engine
++                        .japanese_choice(option.text_id)
++                        .unwrap_or(option.text.as_str());
++                    let base = if japanese {
++                        japanese_text
++                    } else {
++                        option.text.as_str()
++                    };
++                    self.resolve_node_names(node, &format!("{base}{suffix}"), japanese)
++                })
++                .collect(),
++            selected: self.choices.focused(self.cursor),
++            date: if self.settings.show_date && self.director.state.date_visible() {
++                self.director.state.date.clone()
++            } else {
++                String::new()
++            },
++            line: node.id.clone(),
++            skipping: self.skipping,
++            automatic: self.automatic,
++        }
++    }
++}

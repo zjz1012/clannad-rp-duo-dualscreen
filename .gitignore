@@ -1,0 +1,22 @@
+# 游戏本体与构建中间件一律不进仓库
+official/
+raw/
+staging/
+upstream/
+*.apk
+*.idsig
+*.7z
+*.7z.00*
+*.nwa
+*.ovk
+*.wmv
+*.omv
+*.g00
+*.bin
+
+# 系统垃圾
+Thumbs.db
+desktop.ini
+.DS_Store
+__pycache__/
+*.pyc
