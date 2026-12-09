@@ -14,9 +14,34 @@
 | 副屏抢焦点导致主屏停帧 | ✅ 已规避（`FLAG_NOT_FOCUSABLE`） |
 | 主屏输入/渲染 | ✅ 触屏可翻页，未判 occluded |
 | 生命周期 | ✅ HOME 收回、回前台重挂，画面逐字节一致 |
-| 进剧情 | ⏸ 卡在原版资源（`original_audio.ready` 硬门禁） |
+| 进剧情 | ✅ 原版资源（Steam Siglus 版）四类核验全过 |
+| 推摇杆翻页 | ✅ 能（修完后）；修之前是死的 |
+| 副屏点击选项 | ✅ 点选项 → 剧情推进到对应分支 |
+| 手柄按键 | ✅ A/B/X/Y/START/SELECT 均可（修完后） |
 
 截图见 [`shots/`](shots/)。
+
+## 关键结论：输入是这一路唯一真正的坑
+
+`GameActivity extends NativeActivity`，输入通过 **InputEventReceiver → InputQueue → native**
+直达 Rust，**完全绕过 View 的 `dispatch*` 通路**。这一点推翻了几个直觉上很合理的写法：
+
+| 直觉写法 | 真机结果 |
+|---|---|
+| 重写 `dispatchGenericMotionEvent` 拦摇杆 | **从未被调用**（打了日志零输出），是死代码 |
+| 重写 `dispatchKeyEvent` 处理手柄键 | 同上 |
+| `input keyevent KEYCODE_ENTER` 应该能推进 | 到得了 winit，但 `logical_key` 是 `Character("\n")` 不是 `Named(Enter)`，被上游 `supported()` 滤掉 |
+
+正确的接法是在 Rust 侧：winit 把 MotionEvent 转 `Touch` 时**保留了 `device_id`**。真机实测——
+
+| 来源 | device_id | phase | location |
+|---|---|---|---|
+| 手指 | **-1** | Started / Ended | 真实触点 |
+| 手柄摇杆 | **11** | **只有 Moved** | **归一化轴值**（推下 y≈0.9，推上 y≈-0.9，回中 0） |
+
+于是轴向可以直接翻译成指令，复用副屏点击那条 `Cmd` 通路。推到位一条 Moved、回中一条 Moved，
+所以「推一次 = 一句话」天然去抖，不需要计时器。
+
 
 ## 设备实测数据
 
@@ -33,15 +58,18 @@
 
 ## 补丁做了什么
 
-[`patch/dualscreen.patch`](patch/dualscreen.patch) — 11 个文件：
+[`patch/dualscreen.patch`](patch/dualscreen.patch) — 14 个文件：
 
 | 文件 | 作用 |
 |---|---|
 | `src/dualscreen.rs` | 新增。`Panel` 快照（serde）+ `Cmd` 语义指令 + JNI 出口 |
 | `src/ui/dualscreen.rs` | 新增。从 `node`/`choice_options`/`focused` 压快照 |
-| `src/runtime.rs` | 20 Hz 推送面板、指令 drain、`subscreenCommand` JNI 入口 |
-| `packaging/android/Subscreen.java` | 新增。`Presentation` + `PanelView`（纯代码建 View） |
-| `packaging/android/GameActivity.java` | 挂载/销毁副屏、`updateSubscreen`、拦手柄 |
+| `src/alog.rs` | 新增。零依赖直写 logcat（`__android_log_write`，必须 ERROR 级，这台 ROM 吞 Info/Debug） |
+| `src/runtime.rs` | 20 Hz 推送面板、指令 drain、摇杆/手柄键翻译、`subscreenCommand` JNI 入口 |
+| `src/bindings.rs` | 修上游缺陷：Android 的 Enter 是 `Character("\n")`，原逻辑把它滤掉 |
+| `src/lib.rs` | 挂 `alog` 模块 |
+| `packaging/android/Subscreen.java` | 新增。`Presentation` + `PanelView`（纯代码建 View），选项卡片三档配色 |
+| `packaging/android/GameActivity.java` | 挂载/销毁副屏、`updateSubscreen`、生命周期收放 |
 | `build.rs` | `strip_prefix` 剥 `\\?\` 前缀（否则「原版音频不得进包」检查静默失效） |
 | `packaging/android/build.py` | Windows 主机适配：`.cmd`/`.bat` 调用、预编译 helper 复用 |
 | `packaging/android/assets.py` | WebP 编码 Pillow 回退 |
@@ -74,26 +102,46 @@ python packaging/android/build.py --debug-key
 
 ## 踩过的坑（都在 [`notes/`](notes/) 里有完整记录）
 
-真机上炸的两个 bug 都是自己写的：
+真机上炸的 bug 全是自己写的：
 
 1. **启动即闪退** —— `Subscreen` 被写成 `GameActivity` 的字段初始化，字段初始化跑在 `onCreate()` 之前，
    里面 `getSystemService(DISPLAY_SERVICE)` 直接抛
    `IllegalStateException: System services not available to Activities before onCreate()`。
 2. **按 HOME 后副屏留残帧** —— `stop()` 只挂 `onDestroy`，而 HOME 不销毁 Activity。取证方式：
    回桌面前后各截一次副屏，**md5 完全相同**。改成 `onPause → suspend()` / `onResume → resume()`。
+3. **摇杆按键全是死代码** —— 见上文「输入是唯一真正的坑」。
+4. **选项卡片看不出边界** —— 非激活底色 `0xFF152238` 与背景 `(10,20,36)` 几乎同色，两个选项
+   看起来像两行普通文字。改成 `CARD(0xFF1B2C46)` + 描边，实测三档：背景 `(10,20,36)` /
+   普通卡片 `(27,44,70)` / 按下 `(34,64,95)`。
 
 工具链坑：
 
 - `screencap -d` 要的是 **SurfaceFlinger 物理 id**，不是逻辑 displayId（传 0 或 2 都报 invalid）
 - MSYS 会把 `/sdcard/x.png` 改写成 Windows 路径 → `export MSYS_NO_PATHCONV=1`
-- **APK 总字节数不能当「是否重新构建」的判据**：dex 52784→53540 时总大小一模一样（差异被 zip 对齐吸收）
-- 诊断日志用 `Log.e`；Rust 侧上游根本没有日志框架（无 `log`/`android_logger` 依赖）
+- **APK 总字节数不能当「是否重新构建」的判据**：三次构建里有两次总大小完全相同（差异被 zip 对齐吸收），
+  必须比对 `classes.dex` 的 size/sha1 或 `.so` 内的字符串
+- `input` 的 `-d` 在 **command 之前**：`input -d 2 tap x y`，放后面报 `Invalid arguments`
+- 诊断日志用 `Log.e`：这台 ROM 会把 app 的 `Log.i` / `Log.d` 一起吞掉
 
 ## 待办
 
-- 拿原版资源跑通剧情，验证副屏真实面板（逐字露出、选项高亮、滚动历史）
-- 只推摇杆是否能翻页 → 决定手柄通路是主路径还是兜底
-- 原版音频门禁在 `runtime.rs`：`!original_audio.ready` 时丢弃所有输入，且只在 `View::Title` 跑 `ui.update()`
+- 十字键（`Named(ArrowDown/Right)`）目前不推进 —— `Advance` 默认只绑 `Enter/MouseLeft/WheelDown`。
+  摇杆已覆盖同一需求，要走十字键需要另加映射（注意别和设置页的方向键滚动冲突）
+- 副屏纵向留白偏多：正文贴底部、说话人在左上，1280×960 的上半屏基本空着。属于观感问题，未动
+
+## 原版资源要求（实测）
+
+`H:\SteamLibrary\steamapps\common\CLANNAD`（SiglusEngine Steam 版，全小写目录）直接可用：
+
+| 资源 | 需要 | 实测 |
+|---|---|---|
+| 配乐 `bgm/*.nwa` | 51 | 51 ✓ |
+| 音效 `wav/*.nwa` | 44 | 52（多 8 个，不会被 index） |
+| 语音 `koe/*.ovk` | **191 个 bank** | 191，双向零差异 ✓ |
+| 影片 | `mov/OP00_HIGH.wmv` | 只有 `op00.wmv` → 设备上 `cp` 一份即可（只校验音轨可解析） |
+
+只推 `bgm/wav/koe/op00.wmv` 约 2.25GB；`g00/` 2.6GB 不必推（原版美术才用，默认重绘）。
+核验会逐首核对帧数/采样率/声道，**Steam Siglus 版全部通过**。
 
 ## 版权
 

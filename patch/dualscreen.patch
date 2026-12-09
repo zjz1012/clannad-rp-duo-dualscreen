@@ -49,7 +49,7 @@ index 316d780..2e8689d 100644
                      format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
                  hashes.push_str(&format!("({name:?}, {hash:?}),\n"));
 diff --git a/packaging/android/GameActivity.java b/packaging/android/GameActivity.java
-index fabca70..994acd3 100644
+index fabca70..e71585c 100644
 --- a/packaging/android/GameActivity.java
 +++ b/packaging/android/GameActivity.java
 @@ -8,6 +8,8 @@ import android.os.Build;
@@ -82,32 +82,22 @@ index fabca70..994acd3 100644
      }
  
      private void enterFullscreen() {
-@@ -130,10 +139,48 @@ public final class GameActivity extends NativeActivity {
+@@ -130,10 +139,36 @@ public final class GameActivity extends NativeActivity {
          requestBack();
      }
  
 +    /**
-+     * 手柄摇杆 / 十字键在 Android 上是 {@link MotionEvent}，而 winit 的安卓后端
-+     * 把所有 MotionEvent 一律转成 Touch。落到 Rust 侧就是「点了一下屏幕」，
-+     * 表现为玩家没碰屏幕、剧情自己往下走。这里在进入 NativeActivity 之前拦掉。
++     * 手柄输入**不在这里处理**，尽管直觉上应该在这儿。
 +     *
-+     * <p>按键（KeyEvent）不走这条路，所以不会影响手柄按键绑定。
-+     * 首次遇到某类 source 时打一条日志：真机上确认这台机器的摇杆到底上报成什么。
++     * <p>{@link NativeActivity} 通过 InputEventReceiver 直接从 InputQueue 取事件交给
++     * native，完全绕过 View 的 dispatch* 通路。真机实测：这两个重写从头到尾一次都没
++     * 被调用过（打了日志也没有输出），所以早期写的「在这里吞掉摇杆」其实一直是死代码。
++     *
++     * <p>现在摇杆在 Rust 侧处理：winit 把 MotionEvent 转成 {@code Touch} 时保留了
++     * device_id，手指恒为 -1、手柄是真实设备号，且手柄只发 Moved、x/y 就是归一化轴值。
++     * 见 {@code runtime::pad_command}。按键同理走 winit 的 KeyEvent 分支。
 +     */
-+    @Override
-+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
-+        int source = event.getSource();
-+        boolean joystick = (source & InputDevice.SOURCE_CLASS_JOYSTICK) != 0;
-+        boolean dpad = (source & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
-+        if (joystick || dpad) {
-+            if (seenMotionSources.add(source)) {
-+                android.util.Log.i("CLANNAD_INPUT",
-+                    "swallowed gamepad motion source=0x" + Integer.toHexString(source));
-+            }
-+            return true;
-+        }
-+        return super.dispatchGenericMotionEvent(event);
-+    }
++
 +
 +    @Override
 +    protected void onPause() {
@@ -121,8 +111,6 @@ index fabca70..994acd3 100644
 +        subscreen.resume();
 +    }
 +
-+    private final java.util.Set<Integer> seenMotionSources = new java.util.HashSet<>();
-+
      @Override
      protected void onDestroy() {
          // Wake winit before NativeActivity waits for the Rust thread to return.
@@ -133,10 +121,10 @@ index fabca70..994acd3 100644
          super.onDestroy();
 diff --git a/packaging/android/Subscreen.java b/packaging/android/Subscreen.java
 new file mode 100644
-index 0000000..5ae9316
+index 0000000..2c3adb4
 --- /dev/null
 +++ b/packaging/android/Subscreen.java
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,531 @@
 +package org.springhill.clannadremake;
 +
 +import android.app.Presentation;
@@ -345,12 +333,16 @@ index 0000000..5ae9316
 +        private static final int ACCENT = 0xFFB3D1F7;
 +        private static final int PANEL = 0xFF152238;
 +        private static final int DIM = 0xFF8FA6C0;
++        /** 未激活选项的卡片底色与描边：要能看出「这是一排可以点的方块」。 */
++        private static final int CARD = 0xFF1B2C46;
++        private static final int EDGE = 0xFF2C4666;
 +
 +        private final GameActivity activity;
 +        private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
 +        private final TextPaint label = new TextPaint(Paint.ANTI_ALIAS_FLAG);
 +        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
 +        private final Paint rule = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
 +        private final RectF body = new RectF();
 +        private final List<RectF> rows = new ArrayList<>();
 +        private final List<String> choices = new ArrayList<>();
@@ -368,6 +360,8 @@ index 0000000..5ae9316
 +        private boolean skipping;
 +        private boolean automatic;
 +        private String notice = "等待游戏画面";
++        /** 诊断用：上一次打日志时的正文，避免同一条反复刷。 */
++        private String logged = "\u0000";
 +        /** 正文排版缓存：只有内容、可见字数、宽度或字号变化时才重建。 */
 +        private StaticLayout layout;
 +        private int layoutReveal = -1;
@@ -387,6 +381,7 @@ index 0000000..5ae9316
 +            fill.setStyle(Paint.Style.FILL);
 +            rule.setStyle(Paint.Style.FILL);
 +            rule.setColor(ACCENT);
++            stroke.setStyle(Paint.Style.STROKE);
 +        }
 +
 +        /** 解析 Rust 推来的面板。字段名与 {@code dualscreen::Panel} 的 serde 重命名一一对应。 */
@@ -410,6 +405,13 @@ index 0000000..5ae9316
 +                }
 +                if (!"choice".equals(mode)) pressIndex = -1;
 +                notice = noticeFor(mode);
++                // 诊断：只在正文换了的时候打一条，避免 20 Hz 刷屏。
++                if (!content.equals(logged)) {
++                    logged = content;
++                    trace("panel m=" + mode + " rv=" + reveal + "/" + total
++                        + " len=" + content.length() + " dt=[" + date + "] ln=[" + line + "]"
++                        + " ch=" + choices.size() + " txt=[" + content + "]");
++                }
 +            } catch (Exception error) {
 +                // 坏面板宁可保留上一帧，也不要把副屏刷成空白。
 +                Log.w(TAG, "bad panel: " + error);
@@ -536,8 +538,12 @@ index 0000000..5ae9316
 +                RectF box = new RectF(left, y, right, y + height);
 +                rows.add(box);
 +                boolean active = i == selected || i == pressIndex;
-+                fill.setColor(active ? 0xFF22405F : PANEL);
++                fill.setColor(active ? 0xFF22405F : CARD);
 +                canvas.drawRoundRect(box, 7f * u, 7f * u, fill);
++                // 非激活卡片也要有边界，否则两个选项看起来就是两行普通文字。
++                stroke.setColor(active ? ACCENT : EDGE);
++                stroke.setStrokeWidth((active ? 1.6f : 1f) * u);
++                canvas.drawRoundRect(box, 7f * u, 7f * u, stroke);
 +                if (active) {
 +                    canvas.drawRect(new RectF(box.left, box.top + 6f * u, box.left + 3f * u, box.bottom - 6f * u), rule);
 +                }
@@ -827,6 +833,56 @@ index e2d38e1..002cd55 100644
          namespace = "http://schemas.android.com/apk/res/android"
          ET.register_namespace("android", namespace)
          manifest = ET.parse(Path(__file__).with_name("AndroidManifest.xml"))
+diff --git a/src/alog.rs b/src/alog.rs
+new file mode 100644
+index 0000000..fee2c2f
+--- /dev/null
++++ b/src/alog.rs
+@@ -0,0 +1,29 @@
++//! 直接写 logcat，不引入日志框架。
++//!
++//! 这个工程上游没有 `log` / `android_logger` 依赖，真机上排查输入时只能靠这个。
++//! 用 ERROR 优先级：实测这台 RP Duo 的 ROM 会把 app 的 Log.i / Log.d 一起吞掉，
++//! 只有 Log.e 能看见，所以这里固定走最高可见级别。
++
++/// 写一行 logcat。非 Android 目标上是空操作。
++pub fn w(tag: &str, msg: &str) {
++    #[cfg(target_os = "android")]
++    {
++        use std::ffi::CString;
++        #[link(name = "log")]
++        unsafe extern "C" {
++            fn __android_log_write(
++                prio: i32,
++                tag: *const std::os::raw::c_char,
++                text: *const std::os::raw::c_char,
++            ) -> i32;
++        }
++        if let (Ok(t), Ok(m)) = (CString::new(tag), CString::new(msg)) {
++            // ANDROID_LOG_ERROR = 6
++            unsafe { __android_log_write(6, t.as_ptr(), m.as_ptr()) };
++        }
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        let _ = (tag, msg);
++    }
++}
+diff --git a/src/bindings.rs b/src/bindings.rs
+index e957e4b..c3b7aa1 100644
+--- a/src/bindings.rs
++++ b/src/bindings.rs
+@@ -83,6 +83,10 @@ pub fn mouse(button: MouseButton) -> Option<&'static str> {
+ pub fn keyboard(key: &Key) -> Option<String> {
+     use NamedKey::*;
+     let name = match key {
++        // Android 的物理 Enter 被 winit 算成 Character("\n") 而不是 Named(Enter)，
++        // 落到下面那条 len()==1 的分支里就被 supported() 滤掉了，表现为「按键没反应」。
++        // 真机实测（RP Duo + 外接键盘）确认过。
++        Key::Character(c) if matches!(c.as_str(), "\n" | "\r") => "Enter",
+         Key::Character(c) if c.len() == 1 => {
+             return Some(c.to_ascii_uppercase()).filter(|s| supported(s));
+         }
 diff --git a/src/dualscreen.rs b/src/dualscreen.rs
 new file mode 100644
 index 0000000..a53eac8
@@ -1010,8 +1066,21 @@ index a222fc3..913ae4e 100644
  mod fonts;
  mod render;
  mod settings;
+diff --git a/src/lib.rs b/src/lib.rs
+index 62c16dd..80e7c4c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,8 @@
+ extern crate self as clannad_remake;
+ pub mod asset_data;
+ #[cfg(target_os = "android")]
++pub(crate) mod alog;
++#[cfg(target_os = "android")]
+ include!("game_modules.rs");
+ pub mod profile;
+ pub mod captions;
 diff --git a/src/runtime.rs b/src/runtime.rs
-index a205785..fcb36d1 100644
+index a205785..59dbf56 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
 @@ -106,6 +106,9 @@ struct App {
@@ -1033,7 +1102,52 @@ index a205785..fcb36d1 100644
          }
      }
      fn signal(&mut self, signal: Signal, events: &ActiveEventLoop) {
-@@ -534,6 +539,8 @@ impl ApplicationHandler for App {
+@@ -475,6 +480,44 @@ impl ApplicationHandler for App {
+             WindowEvent::Ime(Ime::Preedit(text, _)) => self.ui.search_preedit(text),
+             WindowEvent::Ime(Ime::Disabled) => self.ui.search_preedit(String::new()),
+             WindowEvent::KeyboardInput { event, .. } => {
++                #[cfg(target_os = "android")]
++                {
++                    use std::sync::atomic::{AtomicUsize, Ordering};
++                    static SEEN: AtomicUsize = AtomicUsize::new(0);
++                    if SEEN.fetch_add(1, Ordering::Relaxed) < 20 {
++                        crate::alog::w(
++                            "CLANNAD_KEY",
++                            &format!(
++                                "state={:?} logical={:?} physical={:?}",
++                                event.state, event.logical_key, event.physical_key
++                            ),
++                        );
++                    }
++                }
++                // 手柄按键：winit 的 Android 键码表没覆盖 BUTTON_A/B/X/Y/START/SELECT，
++                // 全部落到 Unidentified(Android(0x0060…))，所以按键默认全废。
++                // 这里按 Android keycode 直接翻译成下屏指令。
++                #[cfg(target_os = "android")]
++                if let winit::keyboard::Key::Unidentified(winit::keyboard::NativeKey::Android(code)) =
++                    &event.logical_key
++                {
++                    let command = match *code {
++                        0x0060 => Some("advance"), // BUTTON_A
++                        0x0061 => Some("menu"),    // BUTTON_B
++                        0x0063 => Some("auto"),    // BUTTON_X
++                        0x0064 => Some("skip"),    // BUTTON_Y
++                        0x006C => Some("menu"),    // BUTTON_START
++                        0x006D => Some("history"), // BUTTON_SELECT
++                        _ => None,
++                    };
++                    if event.state == ElementState::Pressed
++                        && !event.repeat
++                        && let Some(command) = command.and_then(crate::dualscreen::Cmd::parse)
++                    {
++                        crate::dualscreen::android::push(command);
++                    }
++                    return;
++                }
+                 #[cfg(target_os = "android")]
+                 if event.logical_key == Key::Named(NamedKey::BrowserBack) {
+                     if event.state == ElementState::Pressed && !event.repeat {
+@@ -534,6 +577,8 @@ impl ApplicationHandler for App {
                      );
                  }
                  let frame = self.ui.frame();
@@ -1042,7 +1156,7 @@ index a205785..fcb36d1 100644
                  if let Some(renderer) = &mut self.renderer {
                      let ime_rect = self.ui.text_search_rect().map(|[x, y, w, h]| {
                          let (scale, ox, oy) = renderer.geometry(ignore_safe_area);
-@@ -592,6 +599,46 @@ impl ApplicationHandler for App {
+@@ -592,6 +637,46 @@ impl ApplicationHandler for App {
      }
  }
  impl App {
@@ -1089,7 +1203,39 @@ index a205785..fcb36d1 100644
      #[cfg(target_os = "android")]
      fn android_back(&mut self, events: &ActiveEventLoop) {
          if !self.original_audio.ready {return;}
-@@ -853,6 +900,22 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
+@@ -715,6 +800,31 @@ impl App {
+     fn android_touch(&mut self, touch: winit::event::Touch, events: &ActiveEventLoop) {
+         use crate::touch::{Area, Phase};
+         use winit::event::TouchPhase;
++        #[cfg(target_os = "android")]
++        {
++            use std::sync::atomic::{AtomicUsize, Ordering};
++            static SEEN: AtomicUsize = AtomicUsize::new(0);
++            if SEEN.fetch_add(1, Ordering::Relaxed) < 40 {
++                crate::alog::w(
++                    "CLANNAD_TOUCH",
++                    &format!(
++                        "dev={:?} id={} phase={:?} loc=({:.1},{:.1})",
++                        touch.device_id, touch.id, touch.phase, touch.location.x, touch.location.y
++                    ),
++                );
++            }
++        }
++        // 手柄的摇杆/十字键在 Android 上也是 MotionEvent，winit 一律转成 Touch。
++        // 这台 ROM 实测：手指 device_id = -1，带 Started/Ended；手柄 = 真实设备号，
++        // 只有 Moved，且 x/y 就是归一化的轴值（推下 y≈0.9，回中 y=0）。
++        // 所以既能区分，也能读出方向；不拦的话它们会落到 UI 的触摸/悬停通路上。
++        #[cfg(target_os = "android")]
++        if !is_finger(&touch) {
++            if let Some(command) = pad_command(&touch) {
++                crate::dualscreen::android::push(command);
++            }
++            return;
++        }
+         let Some(renderer) = self.renderer.as_ref() else {
+             return;
+         };
+@@ -853,6 +963,22 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
      }
  }
  
@@ -1112,7 +1258,7 @@ index a205785..fcb36d1 100644
  // Android synchronously waits for lifecycle acknowledgements. Keep polling while
  // the 100k-node story and direction indexes are being prepared on a worker.
  #[cfg(target_os = "android")]
-@@ -894,6 +957,7 @@ impl ApplicationHandler for AndroidStartup {
+@@ -894,6 +1020,7 @@ impl ApplicationHandler for AndroidStartup {
              if BACK_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
                  game.android_back(events);
              }
@@ -1120,6 +1266,58 @@ index a205785..fcb36d1 100644
              if let Some(renderer) = &game.renderer { renderer.window.request_redraw(); }
              return;
          }
+@@ -975,3 +1102,51 @@ fn android_main(app: android_activity::AndroidApp) {
+         eprintln!("CLANNAD startup: {error:#}");
+     }
+ }
++
++/// 手指的 MotionEvent device_id 是 -1（本机实测），手柄是真实设备号。
++/// winit 的 `DeviceId` 无法在外部构造常量，只能读 Debug 串。
++///
++/// 兜底：手柄只发 Moved，从不发 Started/Ended，所以凡带起止相位的一律按手指处理。
++/// 这样即使换一台把触摸 id 编成别的值的机器，触摸也不会被误伤。
++#[cfg(target_os = "android")]
++fn is_finger(touch: &winit::event::Touch) -> bool {
++    use winit::event::TouchPhase;
++    matches!(touch.phase, TouchPhase::Started | TouchPhase::Ended | TouchPhase::Cancelled)
++        || format!("{:?}", touch.device_id).contains("-1")
++}
++
++/// 把摇杆/十字键的轴向翻译成下屏指令，复用 `apply_subscreen_commands` 那条通路。
++///
++/// 摇杆只发 Moved：推到位一条（y≈±0.9），回中一条（y=0）。所以「推一次 = 一句话」，
++/// 天然不会连发，不需要计时器。`ARMED` 只是防止某些 ROM 连续发同向 Moved 时连跳。
++#[cfg(target_os = "android")]
++fn pad_command(touch: &winit::event::Touch) -> Option<crate::dualscreen::Cmd> {
++    use crate::dualscreen::{Cmd, Target};
++    use winit::event::TouchPhase;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    static ARMED: AtomicBool = AtomicBool::new(true);
++    if touch.phase != TouchPhase::Moved || is_finger(touch) {
++        return None;
++    }
++    let x = touch.location.x as f32;
++    let y = touch.location.y as f32;
++    let command = if y > 0.55 {
++        Some(Cmd::Advance)
++    } else if y < -0.55 {
++        Some(Cmd::Open(Target::History))
++    } else if x < -0.55 {
++        Some(Cmd::Rollback)
++    } else if x > 0.55 {
++        Some(Cmd::Advance)
++    } else {
++        None
++    };
++    match command {
++        None => {
++            ARMED.store(true, Ordering::Relaxed);
++            None
++        }
++        Some(command) if ARMED.swap(false, Ordering::Relaxed) => Some(command),
++        Some(_) => None,
++    }
++}
 diff --git a/src/ui.rs b/src/ui.rs
 index 00cc3a4..649741e 100644
 --- a/src/ui.rs
