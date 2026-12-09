@@ -42,6 +42,24 @@
 于是轴向可以直接翻译成指令，复用副屏点击那条 `Cmd` 通路。推到位一条 Moved、回中一条 Moved，
 所以「推一次 = 一句话」天然去抖，不需要计时器。
 
+**十字键是例外，它连 x/y 都不给。** 这台手柄把 D-pad 报成 `ABS_HAT0X/Y` 两个 ±1 的轴，
+而 winit 的安卓后端只读 `pointer.x()/y()`（摇杆轴），hat 两个轴被整条丢掉——表现就是
+「十字键完全没反应」，而且它也不发 `KEYCODE_DPAD_*`，按键通路同样打不着。
+
+所以另有一个极小的 winit 补丁 [`patch/winit-0.30.13-dpad.patch`](patch/winit-0.30.13-dpad.patch)：
+合成 `Touch` 时把 hat 值补进坐标（`Pointer::axis_value(Axis::HatX/HatY)` 是公开 API）。
+改完十字键和摇杆就是同一条路，区别只剩「谁更靠边」。
+
+语义上分两层，避免把玩家的选择吞掉：
+
+| 页面 | 十字键 / 摇杆 | 实现 |
+|---|---|---|
+| 标题 / 暂停 / 存档 / 设置 / **选项** | 移动光标 | 翻成 `ArrowUp/Down/Left/Right` 喂回 `ui.key_pressed`，和键盘同一个入口 |
+| 剧情正文 | 上=历史、下/右=推进、左=回滚 | 原有语义 |
+
+去抖用 220ms 时间窗口（收到回中立刻清零），不靠「必须看到回中」——那条事件会丢，
+丢了就会吞掉下一推。实测开始画面入场动画期间的第一下也会被吞，属原作了的动画期输入屏蔽。
+
 
 ## 设备实测数据
 
@@ -55,17 +73,20 @@
 | 副屏 | **displayId 2**，1280×960（4:3），density 320 |
 | 副屏 SurfaceFlinger 物理 id | `4630946897629354131`（HWC display 3，port 147） |
 | 默认占用者 | `com.android.launcher3/.secondarydisplay.SecondaryDisplayLauncher` |
+| 内置手柄 | `/dev/input/event8`，上报名 `Xbox Wireless Controller`（vendor 2022 / product 3002） |
+| **十字键** | **`ABS_HAT0X/Y` 两个 ±1 的轴**，不是 `KEYCODE_DPAD_*` |
 
 ## 补丁做了什么
 
-[`patch/dualscreen.patch`](patch/dualscreen.patch) — 14 个文件：
+[`patch/dualscreen.patch`](patch/dualscreen.patch) — 17 个文件，外加
+[`patch/winit-0.30.13-dpad.patch`](patch/winit-0.30.13-dpad.patch) 一个 33 行的 winit 改动：
 
 | 文件 | 作用 |
 |---|---|
 | `src/dualscreen.rs` | 新增。`Panel` 快照（serde）+ `Cmd` 语义指令 + JNI 出口 |
 | `src/ui/dualscreen.rs` | 新增。从 `node`/`choice_options`/`focused` 压快照 |
 | `src/alog.rs` | 新增。零依赖直写 logcat（`__android_log_write`，必须 ERROR 级，这台 ROM 吞 Info/Debug） |
-| `src/runtime.rs` | 20 Hz 推送面板、指令 drain、摇杆/手柄键翻译、`subscreenCommand` JNI 入口 |
+| `src/runtime.rs` | 20 Hz 推送面板、指令 drain、摇杆/十字键 `pad_command`、手柄键翻译、`subscreenCommand` JNI 入口 |
 | `src/bindings.rs` | 修上游缺陷：Android 的 Enter 是 `Character("\n")`，原逻辑把它滤掉 |
 | `src/lib.rs` | 挂 `alog` 模块 |
 | `packaging/android/Subscreen.java` | 新增。`Presentation` + `PanelView`（纯代码建 View），选项卡片三档配色 |
@@ -73,6 +94,9 @@
 | `build.rs` | `strip_prefix` 剥 `\\?\` 前缀（否则「原版音频不得进包」检查静默失效） |
 | `packaging/android/build.py` | Windows 主机适配：`.cmd`/`.bat` 调用、预编译 helper 复用 |
 | `packaging/android/assets.py` | WebP 编码 Pillow 回退 |
+| `tools/materialize_symlinks.py` | 展开符号链接（Windows 上 `core.symlinks=false` 时 PNG 会被写成文本） |
+| `Cargo.toml` / `Cargo.lock` | `[patch.crates-io]` 指向 `vendor/winit`，并为 glyphon 加同一段 |
+| `vendor/winit`（不随仓库分发） | 靠 `patch/winit-0.30.13-dpad.patch` 复现，只有 `platform_impl/android/mod.rs` 一处 |
 
 设计取向：副屏**什么都不做**——不参与剧情推进、不持有游戏状态，只把 Rust 每帧推来的一份 JSON 画出来，
 再把点击翻成语义指令送回去。副屏挂了不影响上屏。
@@ -86,6 +110,12 @@ cd CLANNAD-remake && git sparse-checkout set --cone src assets packaging build.r
 
 # 2. 打补丁
 git apply /path/to/dualscreen.patch
+
+# 2.5 十字键需要一份本地 winit（只改一个文件）
+cp -r ~/.cargo/registry/src/*/winit-0.30.13 vendor/winit
+rm -f vendor/winit/.cargo-ok vendor/winit/Cargo.lock
+cd vendor/winit && patch -p1 < /path/to/winit-0.30.13-dpad.patch && cd ../..
+cargo update -p winit --offline      # 让 Cargo.lock 指向本地路径
 
 # 3. 本机 core.symlinks=false 时，PNG 符号链接会被写成文本，要先展开
 python scripts/materialize_symlinks.py

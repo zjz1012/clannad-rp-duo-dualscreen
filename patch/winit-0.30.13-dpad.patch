@@ -1,0 +1,33 @@
+--- a/src/platform_impl/android/mod.rs
++++ b/src/platform_impl/android/mod.rs
+@@ -6,7 +6,7 @@
+ use std::sync::{mpsc, Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
++use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
+ use android_activity::{
+     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
+ };
+@@ -402,8 +402,20 @@
+                         };
+ 
+                     for pointer in pointers {
+-                        let location =
++                        // [clannad-patch] 十字键补丁。
++                        //
++                        // 这台掌机（Retroid Pocket Duo）的内置手柄把十字键报成
++                        // `ABS_HAT0X/Y` 两个 ±1 的轴，不走 `KEYCODE_DPAD_*`。
++                        // 上游 winit 只读 x/y（摇杆轴），hat 变化被整条丢掉——
++                        // 表现就是「十字键完全没反应」。hat 非零时用它覆盖坐标，
++                        // 事件形状不变，应用照旧从 `Touch` 里读方向。
++                        let mut location =
+                             PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
++                        let hat_x = pointer.axis_value(Axis::HatX);
++                        let hat_y = pointer.axis_value(Axis::HatY);
++                        if hat_x != 0.0 || hat_y != 0.0 {
++                            location = PhysicalPosition { x: hat_x as _, y: hat_y as _ };
++                        }
+                         trace!(
+                             "Input event {device_id:?}, {phase:?}, loc={location:?}, \
+                              pointer={pointer:?}"

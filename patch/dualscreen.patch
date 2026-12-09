@@ -1,3 +1,36 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3371263..7db96be 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3497,8 +3497,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+ [[package]]
+ name = "winit"
+ version = "0.30.13"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
+ dependencies = [
+  "ahash",
+  "android-activity",
+diff --git a/Cargo.toml b/Cargo.toml
+index 2872c9f..416ea80 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -41,6 +41,10 @@ sha2 = "0.10"
+ [patch.crates-io]
+ # Glyphon 0.12 shares an invariant vertex position with its GLES fragment inputs.
+ glyphon = { path = "vendor/glyphon" }
++# winit 只为安卓后端的十字键改一处：那台掌机的 D-pad 报 `ABS_HAT0X/Y`，
++# 上游只把 MotionEvent 的 x/y 翻成 `Touch`，hat 被整条丢掉，十字键因此全死。
++# 补丁就是 `platform_impl/android/mod.rs` 里十几行，升级时搜 `[clannad-patch]` 重打。
++winit = { path = "vendor/winit" }
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+ x11rb = "0.13"
+@@ -77,3 +81,4 @@ path = "src/main.rs"
+ [profile.android]
+ inherits = "release"
+ lto = false
++
 diff --git a/build.rs b/build.rs
 index 316d780..2e8689d 100644
 --- a/build.rs
@@ -49,19 +82,10 @@ index 316d780..2e8689d 100644
                      format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
                  hashes.push_str(&format!("({name:?}, {hash:?}),\n"));
 diff --git a/packaging/android/GameActivity.java b/packaging/android/GameActivity.java
-index fabca70..e71585c 100644
+index fabca70..2121f75 100644
 --- a/packaging/android/GameActivity.java
 +++ b/packaging/android/GameActivity.java
-@@ -8,6 +8,8 @@ import android.os.Build;
- import android.os.Bundle;
- import android.os.Process;
- import android.view.DisplayCutout;
-+import android.view.InputDevice;
-+import android.view.MotionEvent;
- import android.view.View;
- import android.view.Window;
- import android.view.WindowInsets;
-@@ -27,6 +29,12 @@ public final class GameActivity extends NativeActivity {
+@@ -27,6 +27,12 @@ public final class GameActivity extends NativeActivity {
      static native void closeHdZip(long archive);
      static native void selectOriginalDirectory(String tree, boolean accelerate);
      static native byte[] openingPortrait();
@@ -74,7 +98,7 @@ index fabca70..e71585c 100644
      private final OriginalAudio originalAudio = new OriginalAudio(this);
      public String openingAudioTool() { return getApplicationInfo().nativeLibraryDir + "/libclannad_op_audio.so"; }
      public String listOriginalResources(String uri, boolean artwork) throws Exception { return originalAudio.list(uri, artwork); }
-@@ -101,6 +109,7 @@ public final class GameActivity extends NativeActivity {
+@@ -101,6 +107,7 @@ public final class GameActivity extends NativeActivity {
          });
          window.getDecorView().requestApplyInsets();
          window.getDecorView().post(this::enterFullscreen);
@@ -82,7 +106,7 @@ index fabca70..e71585c 100644
      }
  
      private void enterFullscreen() {
-@@ -130,10 +139,36 @@ public final class GameActivity extends NativeActivity {
+@@ -130,10 +137,41 @@ public final class GameActivity extends NativeActivity {
          requestBack();
      }
  
@@ -91,11 +115,16 @@ index fabca70..e71585c 100644
 +     *
 +     * <p>{@link NativeActivity} 通过 InputEventReceiver 直接从 InputQueue 取事件交给
 +     * native，完全绕过 View 的 dispatch* 通路。真机实测：这两个重写从头到尾一次都没
-+     * 被调用过（打了日志也没有输出），所以早期写的「在这里吞掉摇杆」其实一直是死代码。
++     * 被调用过（这里原本还试过 dispatchGenericMotionEvent + Log.e 打点，按十字键时
++     * 一条日志都不出），所以早期写的「在这里吞掉摇杆 / 读 hat 轴」都是死代码。
 +     *
-+     * <p>现在摇杆在 Rust 侧处理：winit 把 MotionEvent 转成 {@code Touch} 时保留了
++     * <p>摇杆在 Rust 侧处理：winit 把 MotionEvent 转成 {@code Touch} 时保留了
 +     * device_id，手指恒为 -1、手柄是真实设备号，且手柄只发 Moved、x/y 就是归一化轴值。
-+     * 见 {@code runtime::pad_command}。按键同理走 winit 的 KeyEvent 分支。
++     * 见 {@code runtime::pad_command}。按键走 winit 的 KeyEvent 分支。
++     *
++     * <p>十字键也一样——但上游 winit 只读 x/y（摇杆轴），这台机器的 D-pad 走
++     * {@code ABS_HAT0X/Y}，会被整条丢掉。`vendor/winit` 里打了处补丁把 hat 补进
++     * 坐标，所以这里不需要再做任何事。
 +     */
 +
 +
@@ -885,10 +914,10 @@ index e957e4b..c3b7aa1 100644
          }
 diff --git a/src/dualscreen.rs b/src/dualscreen.rs
 new file mode 100644
-index 0000000..a53eac8
+index 0000000..7bb8a46
 --- /dev/null
 +++ b/src/dualscreen.rs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,188 @@
 +//! 副屏面板协议。
 +//!
 +//! 双屏版的边界很窄：上屏（display 1）仍然由 Rust 的 wgpu 渲染器独占，
@@ -983,6 +1012,12 @@ index 0000000..a53eac8
 +pub enum Cmd {
 +    Advance,
 +    Rollback,
++    /// 十字键。菜单 / 选项 / 存档页的上下移动靠它，不走 Action：
++    /// 那几页的光标本来就是键盘方向键驱动的，另开一套只会和键盘分叉。
++    Up,
++    Down,
++    Left,
++    Right,
 +    Choose(usize),
 +    ToggleAuto,
 +    ToggleSkip,
@@ -1000,12 +1035,28 @@ index 0000000..a53eac8
 +        match raw {
 +            "advance" => Some(Cmd::Advance),
 +            "rollback" => Some(Cmd::Rollback),
++            "up" => Some(Cmd::Up),
++            "down" => Some(Cmd::Down),
++            "left" => Some(Cmd::Left),
++            "right" => Some(Cmd::Right),
 +            "auto" => Some(Cmd::ToggleAuto),
 +            "skip" => Some(Cmd::ToggleSkip),
 +            "history" => Some(Cmd::Open(Target::History)),
 +            "menu" => Some(Cmd::Open(Target::Pause)),
 +            _ => None,
 +        }
++    }
++
++    /// 十字键翻成逻辑键，交给 `Ui::key_pressed`——和实体键盘同一个入口。
++    pub fn arrow(self) -> Option<winit::keyboard::Key> {
++        use winit::keyboard::{Key, NamedKey};
++        Some(match self {
++            Cmd::Up => Key::Named(NamedKey::ArrowUp),
++            Cmd::Down => Key::Named(NamedKey::ArrowDown),
++            Cmd::Left => Key::Named(NamedKey::ArrowLeft),
++            Cmd::Right => Key::Named(NamedKey::ArrowRight),
++            _ => return None,
++        })
 +    }
 +}
 +
@@ -1080,7 +1131,7 @@ index 62c16dd..80e7c4c 100644
  pub mod profile;
  pub mod captions;
 diff --git a/src/runtime.rs b/src/runtime.rs
-index a205785..59dbf56 100644
+index a205785..fffdfe4 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
 @@ -106,6 +106,9 @@ struct App {
@@ -1156,7 +1207,7 @@ index a205785..59dbf56 100644
                  if let Some(renderer) = &mut self.renderer {
                      let ime_rect = self.ui.text_search_rect().map(|[x, y, w, h]| {
                          let (scale, ox, oy) = renderer.geometry(ignore_safe_area);
-@@ -592,6 +637,46 @@ impl ApplicationHandler for App {
+@@ -592,6 +637,53 @@ impl ApplicationHandler for App {
      }
  }
  impl App {
@@ -1182,12 +1233,19 @@ index a205785..59dbf56 100644
 +    fn apply_subscreen_commands(&mut self, events: &ActiveEventLoop) {
 +        use crate::dualscreen::{Cmd, Target};
 +        for command in crate::dualscreen::android::take() {
++            // 十字键先分流：它要的是「移动光标」，和 Advance/Rollback 不是一回事。
++            if let Some(key) = command.arrow() {
++                let signal = self.ui.key_pressed(&key);
++                self.signal(signal, events);
++                continue;
++            }
 +            let options = self.ui.director.choice_options().len();
 +            let action = match command {
 +                // 选项界面里点正文不该推进：那会把玩家的选择吞掉。
 +                Cmd::Advance if options > 0 => continue,
 +                Cmd::Advance => Action::Advance,
 +                Cmd::Rollback => Action::Rollback,
++                Cmd::Up | Cmd::Down | Cmd::Left | Cmd::Right => continue,
 +                Cmd::Choose(index) if index < options => Action::Choice(index),
 +                Cmd::Choose(_) => continue,
 +                Cmd::ToggleAuto => Action::Auto,
@@ -1203,7 +1261,7 @@ index a205785..59dbf56 100644
      #[cfg(target_os = "android")]
      fn android_back(&mut self, events: &ActiveEventLoop) {
          if !self.original_audio.ready {return;}
-@@ -715,6 +800,31 @@ impl App {
+@@ -715,6 +807,31 @@ impl App {
      fn android_touch(&mut self, touch: winit::event::Touch, events: &ActiveEventLoop) {
          use crate::touch::{Area, Phase};
          use winit::event::TouchPhase;
@@ -1227,7 +1285,7 @@ index a205785..59dbf56 100644
 +        // 所以既能区分，也能读出方向；不拦的话它们会落到 UI 的触摸/悬停通路上。
 +        #[cfg(target_os = "android")]
 +        if !is_finger(&touch) {
-+            if let Some(command) = pad_command(&touch) {
++            if let Some(command) = self.pad_command(&touch) {
 +                crate::dualscreen::android::push(command);
 +            }
 +            return;
@@ -1235,7 +1293,7 @@ index a205785..59dbf56 100644
          let Some(renderer) = self.renderer.as_ref() else {
              return;
          };
-@@ -853,6 +963,22 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
+@@ -853,6 +970,22 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
      }
  }
  
@@ -1258,7 +1316,7 @@ index a205785..59dbf56 100644
  // Android synchronously waits for lifecycle acknowledgements. Keep polling while
  // the 100k-node story and direction indexes are being prepared on a worker.
  #[cfg(target_os = "android")]
-@@ -894,6 +1020,7 @@ impl ApplicationHandler for AndroidStartup {
+@@ -894,6 +1027,7 @@ impl ApplicationHandler for AndroidStartup {
              if BACK_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
                  game.android_back(events);
              }
@@ -1266,7 +1324,7 @@ index a205785..59dbf56 100644
              if let Some(renderer) = &game.renderer { renderer.window.request_redraw(); }
              return;
          }
-@@ -975,3 +1102,51 @@ fn android_main(app: android_activity::AndroidApp) {
+@@ -975,3 +1109,96 @@ fn android_main(app: android_activity::AndroidApp) {
          eprintln!("CLANNAD startup: {error:#}");
      }
  }
@@ -1283,39 +1341,84 @@ index a205785..59dbf56 100644
 +        || format!("{:?}", touch.device_id).contains("-1")
 +}
 +
-+/// 把摇杆/十字键的轴向翻译成下屏指令，复用 `apply_subscreen_commands` 那条通路。
++/// 把**摇杆 / 十字键**的轴向翻译成下屏指令，复用 `apply_subscreen_commands`
++/// 那条通路。
 +///
-+/// 摇杆只发 Moved：推到位一条（y≈±0.9），回中一条（y=0）。所以「推一次 = 一句话」，
-+/// 天然不会连发，不需要计时器。`ARMED` 只是防止某些 ROM 连续发同向 Moved 时连跳。
++/// 摇杆只发 Moved：推到位一条（y≈±0.9），回中一条（y=0）。所以「推一次 = 一句话」。
++/// 去抖用 220ms 时间窗口（收到回中立刻清零），不靠「必须看到回中」——
++/// 那条事件会丢，丢了就会吞掉下一推。
++///
++/// 十字键本来读不到：那台机器的 D-pad 报 `ABS_HAT0X/Y`，上游 winit 只读摇杆的 x/y。
++/// `vendor/winit` 里有一处补丁把 hat 值补进坐标，于是这里两种设备走同一条路，
++/// 区别只剩「谁更靠边」。
 +#[cfg(target_os = "android")]
-+fn pad_command(touch: &winit::event::Touch) -> Option<crate::dualscreen::Cmd> {
-+    use crate::dualscreen::{Cmd, Target};
-+    use winit::event::TouchPhase;
-+    use std::sync::atomic::{AtomicBool, Ordering};
-+    static ARMED: AtomicBool = AtomicBool::new(true);
-+    if touch.phase != TouchPhase::Moved || is_finger(touch) {
-+        return None;
-+    }
-+    let x = touch.location.x as f32;
-+    let y = touch.location.y as f32;
-+    let command = if y > 0.55 {
-+        Some(Cmd::Advance)
-+    } else if y < -0.55 {
-+        Some(Cmd::Open(Target::History))
-+    } else if x < -0.55 {
-+        Some(Cmd::Rollback)
-+    } else if x > 0.55 {
-+        Some(Cmd::Advance)
-+    } else {
-+        None
-+    };
-+    match command {
-+        None => {
-+            ARMED.store(true, Ordering::Relaxed);
-+            None
++impl App {
++    fn pad_command(&mut self, touch: &winit::event::Touch) -> Option<crate::dualscreen::Cmd> {
++        use crate::dualscreen::{Cmd, Target};
++        use winit::event::TouchPhase;
++        // 上一次真正发出指令的时刻。`None` = 已经回中，随时可以再推。
++        static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
++        if touch.phase != TouchPhase::Moved || is_finger(touch) {
++            return None;
 +        }
-+        Some(command) if ARMED.swap(false, Ordering::Relaxed) => Some(command),
-+        Some(_) => None,
++        let x = touch.location.x as f32;
++        let y = touch.location.y as f32;
++        // 菜单类页面（暂停 / 存档 / 设置 / 标题）和选项界面里，方向就是「移动光标」。
++        // 这时再用「下 = 推进」会直接把玩家的选择吞掉，所以先按方向键走。
++        let navigating = self.ui.view != View::Play
++            || !self.ui.director.choice_options().is_empty();
++        let command = if navigating {
++            if x <= -0.55 {
++                Some(Cmd::Left)
++            } else if x >= 0.55 {
++                Some(Cmd::Right)
++            } else if y <= -0.55 {
++                Some(Cmd::Up)
++            } else if y >= 0.55 {
++                Some(Cmd::Down)
++            } else {
++                None
++            }
++        } else if y > 0.55 {
++            Some(Cmd::Advance)
++        } else if y < -0.55 {
++            Some(Cmd::Open(Target::History))
++        } else if x < -0.55 {
++            Some(Cmd::Rollback)
++        } else if x > 0.55 {
++            Some(Cmd::Advance)
++        } else {
++            None
++        };
++        match command {
++            // 回中：立刻重新上膛。推一次走一格，跟按键一样。
++            None => {
++                if let Ok(mut last) = LAST.lock() {
++                    *last = None;
++                }
++                None
++            }
++            // 去抖按时间窗口判，不再依赖「回中」那条事件。
++            //
++            // 原来靠事件上膛（收到 y=0 才允许下一次），真机实测偶尔会丢回中：
++            // 内核/InputReader 把 1→0→1 合批，或者两次间隔太短，于是下一推被
++            // 白白吞掉——表现就是「连推五下只走四格」。这里改成「离上次指令
++            // 超过 220ms 就放行」，漏一条回中也只是多走一格，不会再吞。
++            Some(command) => {
++                let Ok(mut last) = LAST.lock() else {
++                    return Some(command);
++                };
++                let ready = last.map_or(true, |at: Instant| {
++                    at.elapsed() > Duration::from_millis(220)
++                });
++                if ready {
++                    *last = Some(Instant::now());
++                    Some(command)
++                } else {
++                    None
++                }
++            }
++        }
 +    }
 +}
 diff --git a/src/ui.rs b/src/ui.rs
@@ -1415,3 +1518,81 @@ index 0000000..dd843d6
 +        }
 +    }
 +}
+diff --git a/tools/materialize_symlinks.py b/tools/materialize_symlinks.py
+new file mode 100644
+index 0000000..74b598f
+--- /dev/null
++++ b/tools/materialize_symlinks.py
+@@ -0,0 +1,72 @@
++"""Materialize git symlinks as real copies.
++
++Windows checkouts default to `core.symlinks=false`, so every symlink in the
++repository becomes a small text file holding its target path. `build.rs` asserts
++the PNG magic on every art file, so those placeholders abort the build.
++
++This walks the symlink entries of HEAD and replaces each placeholder with a
++byte copy of its target. Idempotent, and safe to re-run after a new checkout.
++
++    python tools/materialize_symlinks.py [--check]
++"""
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def symlinks():
++    listing = subprocess.run(
++        ["git", "ls-tree", "-r", "HEAD"],
++        cwd=ROOT, capture_output=True, text=True, check=True,
++    ).stdout
++    for line in listing.splitlines():
++        meta, _, path = line.partition("\t")
++        mode, kind, _sha = meta.split()
++        if mode == "120000" and kind == "blob":
++            yield path
++
++
++def resolve(path):
++    """Follow a chain of link placeholders until a real file shows up."""
++    seen = set()
++    current = ROOT / path
++    while current.is_file() and current not in seen:
++        seen.add(current)
++        if current.stat().st_size > 4096:
++            return current
++        text = current.read_text(encoding="utf-8", errors="strict").strip()
++        nxt = current.parent / text
++        if not nxt.exists():
++            return None
++        current = nxt
++    return None
++
++
++def main():
++    check = "--check" in sys.argv
++    broken = []
++    for path in symlinks():
++        link = ROOT / path
++        if not link.is_file():
++            broken.append((path, "missing"))
++            continue
++        target = resolve(path)
++        if target is None:
++            broken.append((path, "target not found"))
++            continue
++        if link.read_bytes() == target.read_bytes():
++            continue
++        if check:
++            print(f"would replace {path} <- {target.relative_to(ROOT)}")
++            continue
++        link.write_bytes(target.read_bytes())
++        print(f"replaced {path} <- {target.relative_to(ROOT)}")
++    for path, why in broken:
++        print(f"skipped {path}: {why}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
