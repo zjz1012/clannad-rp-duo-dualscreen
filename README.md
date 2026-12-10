@@ -262,26 +262,32 @@ python packaging/android/build.py --debug-key
 只推 `bgm/wav/koe/op00.wmv` 约 2.25GB；`g00/` 2.6GB 不必推（原版美术才用，默认重绘）。
 核验会逐首核对帧数/采样率/声道，**Steam Siglus 版全部通过**。
 
-## 发布物：为什么仓库里没有 APK
+## 发布物
 
 | 物 | 体积 | 在哪 |
 |---|---|---|
-| `patch/dualscreen.patch` | 219 KB | **仓库里，唯一需要分发的东西** |
-| 可安装 APK | 2.37 GB | 不进仓库 |
+| `patch/dualscreen.patch` | 219 KB | 仓库里，代码改动都在这 |
+| 完整可安装 APK | 2.37 GB | Release 分 10 卷（见下） |
 
 APK 里 2.21 GB 是 `assets/standard-*.bin`（原版素材转出来的美术 bank，`ZIP_STORED` 不压缩），
 真正改动的只有 `classes.dex`（73 KB）与 `lib/arm64-v8a/libclannad_remake.so`（184 MB）。
-GitHub 单文件上限 100 MB、Release 单附件 2 GB，两个都过不去；素材本身也不该由本仓库分发。
+GitHub 单文件上限 100 MB、Release 单附件上限 2 GB，两个都过不去，所以拆卷放
+[`v2.1.1-dualscreen`](../../releases/tag/v2.1.1-dualscreen)（私有仓库，只有自己能看）。
 
-本地那一份构建产物（`build.py --debug-key` 签名，签名与官方版不同，覆盖安装前要先卸载官方版）：
+下载全部分卷后合并：
 
+```bash
+cat clannad-dualscreen-v2.1.1-arm64.apk.part* > clannad-dualscreen.apk
+sha256sum clannad-dualscreen.apk
+# 1f797fea920a9e036404d0cdd5bb2175a4702c5b62c9a43df60c7310b49c2f68
+# 2,372,237,521 字节
+adb install -r clannad-dualscreen.apk
 ```
-clannad-remake-v2.1.1-android-arm64-debug.apk
-2,372,237,521 字节
-sha256 1f797fea920a9e036404d0cdd5bb2175a4702c5b62c9a43df60c7310b49c2f68
-```
 
-要得到同样的包：按上面「复现」跑一遍 `build.py --debug-key`，素材自备 Steam 版。
+签名是 Android debug keystore，**与官方 APK 不同**：机器上装着官方版要先卸载（存档会丢）；
+覆盖安装本仓库之前的构建没问题（同签名）。单卷校验用 Release 里的 `SHA256SUMS`。
+
+要自己产出同样的包：按下面「复现」跑一遍 `build.py --debug-key`，素材自备 Steam 版。
 
 试过但**不成**的路：只发「dex + so」的 141 MB 载荷、再用脚本合进同版本 APK。
 `zipfile` 重建 2.3 GB 包后 `zipalign` 直接打不开（`Unable to open ... for verification`），
