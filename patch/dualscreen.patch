@@ -82,10 +82,10 @@ index 316d780..2e8689d 100644
                      format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
                  hashes.push_str(&format!("({name:?}, {hash:?}),\n"));
 diff --git a/packaging/android/GameActivity.java b/packaging/android/GameActivity.java
-index fabca70..c6a7a83 100644
+index fabca70..0c8efea 100644
 --- a/packaging/android/GameActivity.java
 +++ b/packaging/android/GameActivity.java
-@@ -27,6 +27,18 @@ public final class GameActivity extends NativeActivity {
+@@ -27,6 +27,20 @@ public final class GameActivity extends NativeActivity {
      static native void closeHdZip(long archive);
      static native void selectOriginalDirectory(String tree, boolean accelerate);
      static native byte[] openingPortrait();
@@ -100,11 +100,13 @@ index fabca70..c6a7a83 100644
 +    /** Rust 每帧推来的面板快照。 */
 +    public void updateSubscreen(String panel) { subscreen.update(panel); }
 +    void subscreenTap(String command) { subscreenCommand(command); }
++    /** 上屏要求下屏滚一格历史浮层。参数是「几格」，正数往下。 */
++    void nudgeSubscreen(String steps) { subscreen.nudge(steps); }
 +    void notifySubscreenReady(boolean ready) { subscreenReady(ready); }
      private final OriginalAudio originalAudio = new OriginalAudio(this);
      public String openingAudioTool() { return getApplicationInfo().nativeLibraryDir + "/libclannad_op_audio.so"; }
      public String listOriginalResources(String uri, boolean artwork) throws Exception { return originalAudio.list(uri, artwork); }
-@@ -101,6 +113,7 @@ public final class GameActivity extends NativeActivity {
+@@ -101,6 +115,7 @@ public final class GameActivity extends NativeActivity {
          });
          window.getDecorView().requestApplyInsets();
          window.getDecorView().post(this::enterFullscreen);
@@ -112,7 +114,7 @@ index fabca70..c6a7a83 100644
      }
  
      private void enterFullscreen() {
-@@ -130,10 +143,41 @@ public final class GameActivity extends NativeActivity {
+@@ -130,10 +145,41 @@ public final class GameActivity extends NativeActivity {
          requestBack();
      }
  
@@ -156,10 +158,10 @@ index fabca70..c6a7a83 100644
          super.onDestroy();
 diff --git a/packaging/android/Subscreen.java b/packaging/android/Subscreen.java
 new file mode 100644
-index 0000000..ae7e99e
+index 0000000..0921cf5
 --- /dev/null
 +++ b/packaging/android/Subscreen.java
-@@ -0,0 +1,1520 @@
+@@ -0,0 +1,1684 @@
 +package org.springhill.clannadremake;
 +
 +import android.app.Presentation;
@@ -306,6 +308,18 @@ index 0000000..ae7e99e
 +        if (view != null) view.apply(payload);
 +    }
 +
++    /**
++     * 上屏要求下屏的历史浮层滚一格（十字键）。
++     *
++     * <p>可能在任意线程调用——Rust 的事件循环不在 UI 线程上。
++     */
++    void nudge(String steps) {
++        activity.runOnUiThread(() -> {
++            PanelView panel = view;
++            if (panel != null) panel.nudge(steps);
++        });
++    }
++
 +    private void attach() {
 +        if (manager == null) return;
 +        // 双屏设备上副屏通常以 PRESENTATION 类别上报；个别机型只把它列在
@@ -402,6 +416,8 @@ index 0000000..ae7e99e
 +        private int cPaper = 0xFFE5EBF1;
 +        private int cPaper2 = 0xFFC9D5E2;
 +        private int cSheet = 0xFFEEF2F6;
++        /** 纸页下缘、被纸自己挡住的暗部。不是另一个颜色，是同一张纸的背部。 */
++        private int cSheet2 = 0xFFE7EDF3;
 +        private int cSheetEdge = 0xFFC9D5DD;
 +        private int cInk = 0xFF293F53;
 +        /** 打字机还没露出来的字。要比正文浅，又不能浅到看不出还有下文。 */
@@ -472,9 +488,15 @@ index 0000000..ae7e99e
 +        private float sceneHue = -1f;
 +        /** 当前场景平均亮度。留作夜景判定，暂时只透传。 */
 +        private float sceneLum = -1f;
++        /**
++         * 当前场景的「本色浓度」。灰蒙蒙的雨场不该被强行染成某个色相，
++         * 夕阳和绿林才该真的把纸染暖染绿——强度跟着它走，而不是一律 1.0。
++         */
++        private float sceneChroma = -1f;
 +        private boolean recolored;
 +        private String recoloredTheme = "";
 +        private float recoloredHue = Float.NaN;
++        private float recoloredChroma = Float.NaN;
 +        private String speaker = "";
 +        private String content = "";
 +        private String secondary = "";
@@ -512,6 +534,8 @@ index 0000000..ae7e99e
 +        /** 历史列表：`{说话人, 正文}`，最新在最前。 */
 +        private final List<String[]> historyRows = new ArrayList<>();
 +        private boolean historyOpen;
++        /** 上屏发来的浮层状态序号。只在它变了的时候照做，本地点击才不会被覆盖。 */
++        private int historySeq;
 +        private float historyScroll;
 +        private float historyMaxScroll;
 +        private final RectF historyBack = new RectF();
@@ -593,7 +617,12 @@ index 0000000..ae7e99e
 +                    scroll = 0f;
 +                    // 剧情往前走了：浮层里那几条已经过期，再开着会让人以为
 +                    // 自己停在旧的位置。用实体键推进时尤其明显。
-+                    historyOpen = false;
++                    if (historyOpen) {
++                        historyOpen = false;
++                        // 浮层的开关有一半由上屏的实体键发令，关的时候要回声一次，
++                        // 否则下一份快照会把已经关掉的浮层又打开。
++                        activity.subscreenTap("history:close");
++                    }
 +                }
 +                // 场景色相可以缺席（标题、读盘点还没画过背景）；缺席时守住上一帧的纸色，
 +                // 别让下屏在转场中间闪一下默认蓝。
@@ -602,6 +631,9 @@ index 0000000..ae7e99e
 +                }
 +                if (panel.has("bl") && !panel.isNull("bl")) {
 +                    sceneLum = (float) panel.optDouble("bl", sceneLum);
++                }
++                if (panel.has("ch") && !panel.isNull("ch")) {
++                    sceneChroma = (float) panel.optDouble("ch", sceneChroma);
 +                }
 +                recolorIfNeeded();
 +                choices.clear();
@@ -632,8 +664,23 @@ index 0000000..ae7e99e
 +                    armed = -1;
 +                }
 +                boolean story = "story".equals(mode) || "choice".equals(mode);
-+                // 选项页也要收掉浮层：那一刻玩家唯一该看的就是选项。
-+                if (!"story".equals(mode)) historyOpen = false;
++                // 浮层开合：实体 SELECT / B 在上屏发令，这里按「序号」执行。
++                // 只认序号变过的快照——触屏刚点开的浮层，不能被下一帧的旧状态按回去。
++                int seq = panel.optInt("hn", 0);
++                if (seq != historySeq) {
++                    historySeq = seq;
++                    if (panel.optBoolean("hv", false) && story) {
++                        if (!historyOpen) historyScroll = 0f;
++                        historyOpen = true;
++                    } else {
++                        historyOpen = false;
++                    }
++                }
++                // 选项页与面板态本地也要收：那一刻玩家唯一该看的就是选项（或上屏的面板）。
++                if (!story && historyOpen) {
++                    historyOpen = false;
++                    activity.subscreenTap("history:close");
++                }
 +                if (story) {
 +                    frozen = false;
 +                    heldSpeaker = speaker;
@@ -747,13 +794,81 @@ index 0000000..ae7e99e
 +            return best;
 +        }
 +
++        /** 纸的固有色。没有一张纸是纯白的，暖一点才像纤维，也才压得住偏冷的色相。 */
++        private static final int ALBEDO = 0xFFFAF8F3;
++        /**
++         * 光锚点的饱和度：先把色相落在一个「确实是彩色」的位置，再按 chroma 往白里拉。
++         * 用 S=1 当锚点会让绿变成薄荷、橙变成褐——那是滤片，不是光。
++         */
++        private static final double ANCHOR_SATURATION = 0.60;
++
++        /** sRGB 通道（0..255）→ 线性光。相对亮度那套用的是 0..1，别混。 */
++        private static double toLinear(double channel) {
++            double value = channel / 255.0;
++            return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
++        }
++
++        /** 线性光 → sRGB 通道（0..255）。 */
++        private static int encodeChannel(double value) {
++            value = Math.max(0, Math.min(1, value));
++            double out = value <= 0.0031308 ? value * 12.92 : 1.055 * Math.pow(value, 1 / 2.4) - 0.055;
++            return (int) Math.round(out * 255);
++        }
++
++        private static final double[] LUM_WEIGHTS = {0.2126, 0.7152, 0.0722};
++
++        /**
++         * 把「纸的固有色」乘上一盏环境光，再把明度归一到这一层的目标。
++         *
++         * <p>旧版是直接 HSL 出一个纸色：色相换成场景的，饱和度与明度钉死。
++         * 结果整块屏只有一个色相、一个明度——纸页、外围、底栏几乎同色，
++         * 看着像盖了一张彩色滤片，而不是一张纸压在某样东西上。
++         *
++         * <p>这里是乘法：绿光下纸偏绿，但固有色里的暖黄还在，不会变成薄荷绿；
++         * 归一那一步保证任何色相都不会偏暗——橙光直乘会发褐，正是要避开的。
++         * 顺带一个真实世界的事实：同一个色相，亮面更接近白、暗面更显色。
++         *
++         * @param chroma 这盏光有多显色，0 是纯白光。
++         * @param target 这一层的目标相对亮度。层级靠它排，不靠色相。
++         */
++        private static int lit(double hue, double chroma, double target) {
++            int pure = hsl(hue, ANCHOR_SATURATION, 0.5);
++            double[] channel = new double[3];
++            double luminance = 0;
++            for (int i = 0; i < 3; i++) {
++                int shift = 16 - i * 8;
++                double albedo = toLinear((ALBEDO >> shift) & 0xFF);
++                double light = toLinear((pure >> shift) & 0xFF);
++                channel[i] = albedo * (1 - chroma * (1 - light));
++                luminance += LUM_WEIGHTS[i] * channel[i];
++            }
++            double scale = luminance > 1e-6 ? target / luminance : 1;
++            return 0xFF000000
++                | (encodeChannel(channel[0] * scale) << 16)
++                | (encodeChannel(channel[1] * scale) << 8)
++                | encodeChannel(channel[2] * scale);
++        }
++
++        /**
++         * 场景本色浓度 → 这层纸被染多少。0.18 以下当无彩色处理（雨、雾、夜景），
++         * 0.53 以上给满。灰场不染不是偷懒：雨天的纸本来就该是灰白的。
++         */
++        private double tintStrength() {
++            double chroma = sceneChroma >= 0 ? sceneChroma : 0.40;
++            return Math.max(0.0, Math.min(1.0, (chroma - 0.18) / 0.35));
++        }
++
 +        /** 主题或场景色相变了才重算；也顺带让两个排版缓存失效（Span 颜色写在里面）。 */
 +        private void recolorIfNeeded() {
-+            if (recolored && theme.equals(recoloredTheme) && sceneHue == recoloredHue) return;
++            if (recolored && theme.equals(recoloredTheme) && sceneHue == recoloredHue
++                && sceneChroma == recoloredChroma) {
++                return;
++            }
 +            snapshotChrome(fromChrome);
 +            recolored = true;
 +            recoloredTheme = theme;
 +            recoloredHue = sceneHue;
++            recoloredChroma = sceneChroma;
 +            recolor();
 +            trace("recolor theme=" + theme + " hue=" + sceneHue
 +                + " sheet=" + String.format("%06X", cSheet & 0xFFFFFF));
@@ -776,7 +891,7 @@ index 0000000..ae7e99e
 +            secondaryText = "";
 +        }
 +
-+        private static final int CHROME_SLOTS = 8;
++        private static final int CHROME_SLOTS = 9;
 +        private final int[] fromChrome = new int[CHROME_SLOTS];
 +        private final int[] toChrome = new int[CHROME_SLOTS];
 +        private long recolorAt;
@@ -786,14 +901,15 @@ index 0000000..ae7e99e
 +            into[0] = cPaper;
 +            into[1] = cPaper2;
 +            into[2] = cSheet;
-+            into[3] = cSheetEdge;
-+            into[4] = cLine;
-+            into[5] = cBar;
-+            into[6] = cBarEdge;
-+            into[7] = cSelected;
++            into[3] = cSheet2;
++            into[4] = cSheetEdge;
++            into[5] = cLine;
++            into[6] = cBar;
++            into[7] = cBarEdge;
++            into[8] = cSelected;
 +        }
 +
-+        /** 按进度把八块「纸与底栏」的颜色从起点混到终点。 */
++        /** 按进度把九块「纸与底栏」的颜色从起点混到终点。 */
 +        private void blendChrome(float progress) {
 +            for (int i = 0; i < CHROME_SLOTS; i++) {
 +                int a = fromChrome[i];
@@ -806,10 +922,11 @@ index 0000000..ae7e99e
 +                    case 0: cPaper = mixed; break;
 +                    case 1: cPaper2 = mixed; break;
 +                    case 2: cSheet = mixed; break;
-+                    case 3: cSheetEdge = mixed; break;
-+                    case 4: cLine = mixed; break;
-+                    case 5: cBar = mixed; break;
-+                    case 6: cBarEdge = mixed; break;
++                    case 3: cSheet2 = mixed; break;
++                    case 4: cSheetEdge = mixed; break;
++                    case 5: cLine = mixed; break;
++                    case 6: cBar = mixed; break;
++                    case 7: cBarEdge = mixed; break;
 +                    default: cSelected = mixed; break;
 +                }
 +            }
@@ -821,6 +938,7 @@ index 0000000..ae7e99e
 +                cPaper = 0xFFE5EBF1;
 +                cPaper2 = 0xFFC9D5E2;
 +                cSheet = 0xFFEEF2F6;
++                cSheet2 = 0xFFE7EDF3;
 +                cSheetEdge = 0xFFC9D5DD;
 +                cInk = 0xFF293F53;
 +                cUnread = 0xFFA3B3C4;
@@ -838,6 +956,7 @@ index 0000000..ae7e99e
 +            if (dark) {
 +                int sheet = hsl(hue, 0.13, 0.19);
 +                cSheet = sheet;
++                cSheet2 = hsl(hue, 0.13, 0.165);
 +                cSheetEdge = hsl(hue, 0.13, 0.30);
 +                cPaper = hsl(hue, 0.13, 0.145);
 +                cPaper2 = hsl(hue, 0.13, 0.105);
@@ -851,23 +970,28 @@ index 0000000..ae7e99e
 +                cSelected = hsl(hue, 0.30, 0.28);
 +                return;
 +            }
-+            // 色相染纸：纸永远是纸，只有那一点点色相跟着上屏走。
-+            // 饱和度锁在 0.10 左右：再低肉眼看不出来，再高就不像纸了。
-+            int sheet = hsl(hue, 0.10, 0.908);
++            // 色相染纸：纸有固有色，场景只提供「这盏光是什么色」。
++            // 层级靠明度排——纸页最亮（像被灯照着）、底栏介于中间、外围是压暗的桌面。
++            // 旧版三层都钉在 0.86~0.915，等于没有层级，才会看着像一块色板。
++            double t = tintStrength();
++            double sheetChroma = 0.030 + 0.045 * t;   // 纸页：只染一丝，白纸要还是白纸
++            double deskChroma = 0.140 + 0.080 * t;    // 外围：颜色主要住在这里
++            int sheet = lit(hue, sheetChroma, 0.885);
 +            cSheet = sheet;
-+            cSheetEdge = hsl(hue, 0.16, 0.76);
-+            cPaper = hsl(hue, 0.11, 0.915);
-+            cPaper2 = hsl(hue, 0.11, 0.86);
++            cSheet2 = lit(hue, sheetChroma * 1.30, 0.855);
++            cSheetEdge = lit(hue, deskChroma * 1.15, 0.780);
++            cPaper = lit(hue, deskChroma, 0.735);
++            cPaper2 = lit(hue, deskChroma * 1.25, 0.665);
 +            // 正文刻意保持近中性：纸染绿了，字再染绿就成了「绿纸绿笔」，
 +            // 可读性会往下掉。只让 accent 跟着主题走，因为它是指示色。
-+            cInk = fitContrast(hue, 0.06, sheet, 8.0, -1);
++            cInk = fitContrast(hue, 0.05, sheet, 8.0, -1);
 +            cMuted = fitContrast(hue, 0.10, sheet, 5.0, -1);
 +            cAccent = fitContrast(hue, 0.38, sheet, 4.8, -1);
 +            cUnread = fitContrast(hue, 0.08, sheet, 2.4, -1);
-+            cLine = hsl(hue, 0.07, 0.73);
-+            cBar = hsl(hue, 0.12, 0.86);
-+            cBarEdge = hsl(hue, 0.14, 0.70);
-+            cSelected = hsl(hue, 0.30, 0.82);
++            cLine = lit(hue, deskChroma * 0.95, 0.640);
++            cBar = lit(hue, deskChroma * 0.80, 0.800);
++            cBarEdge = lit(hue, deskChroma * 1.15, 0.700);
++            cSelected = lit(hue, deskChroma * 1.55, 0.845);
 +        }
 +
 +        @Override
@@ -930,7 +1054,8 @@ index 0000000..ae7e99e
 +                drawPage(canvas, width, height, u);
 +                drawReading(canvas, u);
 +                drawBar(canvas, width, height, u);
-+                fill.setColor(0x8EE9EDF2);
++                // 遮罩本身也得跟纸色走：写死一层浅灰蓝，在绿纸或夜间主题上会是一块膏药。
++                fill.setColor((cPaper & 0x00FFFFFF) | 0x7A000000);
 +                canvas.drawRect(0, 0, width, height, fill);
 +                drawFrozenTag(canvas, width, height, u);
 +                return;
@@ -1022,12 +1147,32 @@ index 0000000..ae7e99e
 +            float top = metaH + PAGE_TOP * u;
 +            float bottom = height - BAR_H * u - PAGE_BOTTOM * u;
 +            page.set(PAGE_SIDE * u, top, width - PAGE_SIDE * u, bottom);
-+            fill.setColor(cSheet);
++
++            // 纸投在桌面上的影子。没有它，纸页就是贴在屏上的一块色块；
++            // 偏右下一点，因为光从来不是从正上方来的。
++            float shadow = 7f * u;
++            fill.setShader(new LinearGradient(0, page.bottom, 0, page.bottom + shadow,
++                0x38000000, 0x00000000, Shader.TileMode.CLAMP));
++            canvas.drawRect(page.left + 2f * u, page.bottom,
++                page.right + 3f * u, page.bottom + shadow, fill);
++            fill.setShader(null);
++
++            // 纸面本身也吃光：上缘亮、下缘暗一线。一整块死色才像塑料。
++            fill.setShader(new LinearGradient(0, page.top, 0, page.bottom,
++                cSheet, cSheet2, Shader.TileMode.CLAMP));
 +            canvas.drawRect(page, fill);
++            fill.setShader(null);
++
 +            stroke.setColor(cSheetEdge);
 +            stroke.setStrokeWidth(Math.max(1f, u / 2f));
 +            stroke.setStyle(Paint.Style.STROKE);
 +            canvas.drawRect(page, stroke);
++
++            // 上缘一道受光的亮边：纸是压着桌面的，朝光那一面会先亮起来。
++            label.setColor(cSheet);
++            label.setStyle(Paint.Style.STROKE);
++            label.setStrokeWidth(Math.max(1f, u));
++            canvas.drawLine(page.left, page.top, page.right, page.top, label);
 +        }
 +
 +        private void drawReading(Canvas canvas, float u) {
@@ -1388,7 +1533,7 @@ index 0000000..ae7e99e
 +            float h = 30f * u;
 +            RectF pill = new RectF(width * 0.5f - w * 0.5f - padX, height * 0.5f - h * 0.5f,
 +                width * 0.5f + w * 0.5f + padX, height * 0.5f + h * 0.5f);
-+            fill.setColor(0xF2EEF2F6);
++            fill.setColor((cSheet & 0x00FFFFFF) | 0xF2000000);
 +            canvas.drawRect(pill, fill);
 +            stroke.setColor(cSheetEdge);
 +            stroke.setStrokeWidth(Math.max(1f, u / 2f));
@@ -1513,6 +1658,23 @@ index 0000000..ae7e99e
 +            canvas.drawText(notice, width * 0.5f - w * 0.5f, height * 0.5f, accent);
 +        }
 +
++        /**
++         * 历史浮层的键盘滚动。一步 42u（真机 84px，约半条），长按由事件重复驱动。
++         */
++        void nudge(String steps) {
++            if (!historyOpen) return;
++            float step;
++            try {
++                step = Float.parseFloat(steps) * 42f * unit();
++            } catch (NumberFormatException ignored) {
++                return;
++            }
++            historyScroll += step;
++            if (historyScroll < 0) historyScroll = 0f;
++            if (historyScroll > historyMaxScroll) historyScroll = historyMaxScroll;
++            invalidate();
++        }
++
 +        @Override
 +        public boolean onTouchEvent(MotionEvent event) {
 +            int action = event.getActionMasked();
@@ -1550,6 +1712,8 @@ index 0000000..ae7e99e
 +                }
 +                if (historyBack.contains(x, y)) {
 +                    historyOpen = false;
++                    // 上屏记着这个状态（实体 B 要先收浮层再退面板），得回声一次。
++                    activity.subscreenTap("history:close");
 +                    invalidate();
 +                }
 +                return true;
@@ -1627,9 +1791,11 @@ index 0000000..ae7e99e
 +            }
 +            if (barPressed >= 0 && barPressed == barAt(x, y) && barPressed < barCommands.length) {
 +                if ("history".equals(barCommands[barPressed])) {
-+                    // 历史留在下屏：上屏继续演，玩家在下面翻。上屏那页仍可由手柄「上」键打开。
++                    // 历史留在下屏：上屏继续演，玩家在下面翻。
++                    // 实体 SELECT 键走的是同一条路（上屏发 `history:open` 下来）。
 +                    historyOpen = true;
 +                    historyScroll = 0f;
++                    activity.subscreenTap("history:open");
 +                    invalidate();
 +                    return true;
 +                }
@@ -1909,10 +2075,10 @@ index e957e4b..c3b7aa1 100644
          }
 diff --git a/src/dualscreen.rs b/src/dualscreen.rs
 new file mode 100644
-index 0000000..a26fb49
+index 0000000..045b495
 --- /dev/null
 +++ b/src/dualscreen.rs
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,311 @@
 +//! 副屏面板协议。
 +//!
 +//! 双屏版的边界很窄：上屏（display 1）仍然由 Rust 的 wgpu 渲染器独占，
@@ -1997,6 +2163,21 @@ index 0000000..a26fb49
 +    /// 当前场景平均亮度（0..1）。「全跟随」与夜景判定用。
 +    #[serde(rename = "bl", skip_serializing_if = "Option::is_none")]
 +    pub luminance: Option<f32>,
++    /// 当前场景的「本色浓度」（0..1）：最浓那两成的平均饱和度。
++    /// 下屏拿它决定染多深——灰雨场不该被强行染成某个色相。
++    #[serde(rename = "ch", skip_serializing_if = "Option::is_none")]
++    pub chroma: Option<f32>,
++    /// 下屏的历史浮层该不该开着。
++    ///
++    /// 浮层画在 Java 那边（上屏继续演出），但**谁能开它**有两路：底栏触屏、
++    /// 以及实体 SELECT 键。触屏直接改本地状态，实体的那条得从上屏发下来，
++    /// 所以这里声明「期望状态」。配合下面的序号，两边不会互相打架。
++    #[serde(rename = "hv")]
++    pub history_open: bool,
++    /// 每改一次浮层状态加一。Java 只在序号变了时才照做——
++    /// 否则本地刚点开、下一份快照又说「关着」，就会闪一下。
++    #[serde(rename = "hn")]
++    pub history_seq: u32,
 +    /// 历史对白，**最新的在最前**。只放能一屏扫过去的量（16 条），
 +    /// 下屏自己滚动；再多就只是把跨 JNI 的字符串翻倍。
 +    #[serde(rename = "hs", skip_serializing_if = "Vec::is_empty")]
@@ -2026,9 +2207,11 @@ index 0000000..a26fb49
 +
 +/// 副屏可以主动拉起的面板。上游的 `Action` 有几十个分支，
 +/// 副屏只覆盖阅读时最常用的几个；其余仍走手柄。
++///
++/// 历史不在这里：它画在下屏自己身上（见 [`Cmd::History`]），
++/// 打开上屏的 `View::History` 会把演出盖掉，那不是双屏该做的事。
 +#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 +pub enum Target {
-+    History,
 +    Pause,
 +    Save,
 +    Load,
@@ -2057,6 +2240,9 @@ index 0000000..a26fb49
 +    Back,
 +    /// 换纸面主题。设置里那个开关就是这个指令的持久化结果。
 +    Theme(crate::settings::SubscreenTheme),
++    /// 开关下屏的历史浮层。**不**打开上屏的 `View::History`——
++    /// 双屏的意义是上面继续演、下面往回翻，两处行为必须同一个。
++    History(bool),
 +    Open(Target),
 +}
 +
@@ -2088,7 +2274,8 @@ index 0000000..a26fb49
 +            "skip" => Some(Cmd::ToggleSkip),
 +            "replay" => Some(Cmd::Replay),
 +            "back" => Some(Cmd::Back),
-+            "history" => Some(Cmd::Open(Target::History)),
++            "history" | "history:open" => Some(Cmd::History(true)),
++            "history:close" => Some(Cmd::History(false)),
 +            "menu" => Some(Cmd::Open(Target::Pause)),
 +            "save" => Some(Cmd::Open(Target::Save)),
 +            "load" => Some(Cmd::Open(Target::Load)),
@@ -2173,6 +2360,27 @@ index 0000000..a26fb49
 +            }
 +        }
 +        crate::runtime::wake_android();
++    }
++
++    /// 让下屏的历史浮层滚一格。
++    ///
++    /// 浮层画在 Java 那边，上屏只知道「现在开着」；实体十字键要滚它，
++    /// 就得有一条上屏 → 下屏的通道。不能塞进 `Panel`：那份快照 20 Hz 会被合并，
++    /// 连按两下只会滚一下。所以单独开一个直呼方法。
++    pub(crate) fn nudge(delta: f32) {
++        let _ = crate::android_bridge::with_env(|env, activity| {
++            let value = env
++                .new_string(format!("{delta}"))
++                .context("allocate nudge payload")?;
++            env.call_method(
++                activity,
++                "nudgeSubscreen",
++                "(Ljava/lang/String;)V",
++                &[JValue::from(&value)],
++            )
++            .context("GameActivity.nudgeSubscreen")?;
++            Ok(())
++        });
 +    }
 +
 +    pub(crate) fn take() -> Vec<Cmd> {
@@ -2755,10 +2963,10 @@ index 7453f1b..8eaab0c 100644
 +    }
 +}
 diff --git a/src/render/textures.rs b/src/render/textures.rs
-index 8b1b7bd..6ce1ca5 100644
+index 8b1b7bd..c65a564 100644
 --- a/src/render/textures.rs
 +++ b/src/render/textures.rs
-@@ -1,422 +1,614 @@
+@@ -1,422 +1,621 @@
 -//! Upload only artwork used by the current frame; keep a small GPU cache.
 -use super::{
 -    PresentedArtwork, Quad, hd_art,
@@ -3211,6 +3419,9 @@ index 8b1b7bd..6ce1ca5 100644
 +    pub hue: f32,
 +    /// 平均相对亮度，0..1。
 +    pub lum: f32,
++    /// 本色浓度：参与投票的那批像素的平均饱和度。
++    /// 用来决定下屏染多深——灰雨场和夕阳不该染得一样重。
++    pub chroma: f32,
 +    /// 算不出来（纯黑、纯白、灰度图）时为 false。
 +    pub valid: bool,
 +}
@@ -3277,7 +3488,7 @@ index 8b1b7bd..6ce1ca5 100644
 +    const GRID_H: u32 = 36;
 +    let (image_w, image_h) = (image.width().max(1), image.height().max(1));
 +
-+    let mut colored: Vec<(f32, f32)> = Vec::with_capacity((GRID_W * GRID_H) as usize);
++    let mut colored: Vec<(f32, f32, f32)> = Vec::with_capacity((GRID_W * GRID_H) as usize);
 +    let mut luminance = 0f32;
 +    let mut samples = 0f32;
 +
@@ -3300,7 +3511,7 @@ index 8b1b7bd..6ce1ca5 100644
 +            // 平均色拉平，最后算出一个「什么都不是」的灰。
 +            if saturation > 0.08 && max > 0.12 {
 +                let weight = saturation * saturation * max;
-+                colored.push((hue_of(r, g, b, max, min), weight));
++                colored.push((hue_of(r, g, b, max, min), saturation, weight));
 +            }
 +            luminance += 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
 +            samples += 1.;
@@ -3312,20 +3523,23 @@ index 8b1b7bd..6ce1ca5 100644
 +        return SceneTint {
 +            hue: 0.,
 +            lum,
++            chroma: 0.,
 +            valid: false,
 +        };
 +    }
 +    // 按权重取前两成，再做圆周平均：单靠一个峰值会在跨色相的场景里跳来跳去。
-+    colored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
++    colored.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
 +    let keep = (colored.len() as f32 * 0.2).ceil() as usize;
 +    let keep = keep.clamp(1, colored.len());
 +    let mut x = 0f32;
 +    let mut y = 0f32;
 +    let mut weight = 0f32;
-+    for &(hue, item) in &colored[..keep] {
++    let mut saturation = 0f32;
++    for &(hue, item_saturation, item) in &colored[..keep] {
 +        let angle = hue.to_radians();
 +        x += angle.cos() * item;
 +        y += angle.sin() * item;
++        saturation += item_saturation * item;
 +        weight += item;
 +    }
 +    let hue = if weight > f32::EPSILON {
@@ -3337,6 +3551,7 @@ index 8b1b7bd..6ce1ca5 100644
 +    SceneTint {
 +        hue,
 +        lum,
++        chroma: if weight > f32::EPSILON { saturation / weight } else { 0. },
 +        valid: true,
 +    }
 +}
@@ -4022,7 +4237,7 @@ index c57182a..378463c 100644
 +    }
 +}
 diff --git a/src/runtime.rs b/src/runtime.rs
-index a205785..7945f54 100644
+index a205785..b4b29e9 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
 @@ -106,6 +106,9 @@ struct App {
@@ -4044,7 +4259,7 @@ index a205785..7945f54 100644
          }
      }
      fn signal(&mut self, signal: Signal, events: &ActiveEventLoop) {
-@@ -475,6 +480,44 @@ impl ApplicationHandler for App {
+@@ -475,6 +480,73 @@ impl ApplicationHandler for App {
              WindowEvent::Ime(Ime::Preedit(text, _)) => self.ui.search_preedit(text),
              WindowEvent::Ime(Ime::Disabled) => self.ui.search_preedit(String::new()),
              WindowEvent::KeyboardInput { event, .. } => {
@@ -4064,32 +4279,82 @@ index a205785..7945f54 100644
 +                }
 +                // 手柄按键：winit 的 Android 键码表没覆盖 BUTTON_A/B/X/Y/START/SELECT，
 +                // 全部落到 Unidentified(Android(0x0060…))，所以按键默认全废。
-+                // 这里按 Android keycode 直接翻译成下屏指令。
++                //
++                // 这里分两条路：
++                // * **剧情里**这些键是「阅读操作」（推进、自动、快进、历史），翻成下屏指令；
++                // * **任何面板里**（存档、设置、历史、标题）它们必须退回键盘语义。
++                //   否则存档页上按 A 会被翻成 `Action::Advance`，而那在存档页什么也不做——
++                //   玩家手里按着 A 却没反应，只能去摸屏幕。
 +                #[cfg(target_os = "android")]
 +                if let winit::keyboard::Key::Unidentified(winit::keyboard::NativeKey::Android(code)) =
 +                    &event.logical_key
 +                {
-+                    let command = match *code {
-+                        0x0060 => Some("advance"), // BUTTON_A
-+                        0x0061 => Some("menu"),    // BUTTON_B
-+                        0x0063 => Some("auto"),    // BUTTON_X
-+                        0x0064 => Some("skip"),    // BUTTON_Y
-+                        0x006C => Some("menu"),    // BUTTON_START
-+                        0x006D => Some("history"), // BUTTON_SELECT
-+                        _ => None,
-+                    };
-+                    if event.state == ElementState::Pressed
-+                        && !event.repeat
-+                        && let Some(command) = command.and_then(crate::dualscreen::Cmd::parse)
-+                    {
-+                        crate::dualscreen::android::push(command);
++                    let pressed = event.state == ElementState::Pressed && !event.repeat;
++                    if pressed && self.ui.view == View::Play {
++                        let command = match *code {
++                            // BUTTON_A：推进。选项页里由 Rust 侧挡掉，不会吞掉选择。
++                            0x0060 => Some("advance"),
++                            // BUTTON_B：先收下屏浮层，没浮层才是「菜单」。
++                            0x0061 => Some(if self.ui.subscreen_history {
++                                "history:close"
++                            } else {
++                                "menu"
++                            }),
++                            // BUTTON_X / BUTTON_Y：自动 / 快进，底栏会高亮同一格。
++                            0x0063 => Some("auto"),
++                            0x0064 => Some("skip"),
++                            // BUTTON_START：面板。这是**唯一**该占上屏的低频操作。
++                            0x006C => Some("menu"),
++                            // BUTTON_SELECT：下屏的历史浮层，和点底栏「历史」同一件事。
++                            0x006D => Some("history:open"),
++                            _ => None,
++                        };
++                        if let Some(command) = command.and_then(crate::dualscreen::Cmd::parse) {
++                            crate::dualscreen::android::push(command);
++                        }
++                        return;
 +                    }
-+                    return;
++                    if pressed
++                        && let Some(key) = match *code {
++                            0x0060 => Some(Key::Named(NamedKey::Enter)),
++                            0x0061 | 0x006C => Some(Key::Named(NamedKey::Escape)),
++                            _ => None,
++                        }
++                    {
++                        let signal = self.ui.key_pressed(&key);
++                        self.signal(signal, events);
++                        return;
++                    }
++                    if pressed {
++                        // 其余键在面板里没有对应语义，但也不能漏给后面的分支。
++                        return;
++                    }
 +                }
                  #[cfg(target_os = "android")]
                  if event.logical_key == Key::Named(NamedKey::BrowserBack) {
                      if event.state == ElementState::Pressed && !event.repeat {
-@@ -534,6 +577,8 @@ impl ApplicationHandler for App {
+@@ -482,6 +554,20 @@ impl ApplicationHandler for App {
+                     }
+                     return;
+                 }
++                // 下屏的历史浮层开着时，十字键上下就是滚它。
++                // 放在「重复事件过滤」之前：按住应该连续滚，而不是滚一格就停。
++                #[cfg(target_os = "android")]
++                if self.ui.subscreen_history && event.state == ElementState::Pressed {
++                    let step = match event.logical_key {
++                        Key::Named(NamedKey::ArrowUp) => Some(-1.),
++                        Key::Named(NamedKey::ArrowDown) => Some(1.),
++                        _ => None,
++                    };
++                    if let Some(step) = step {
++                        crate::dualscreen::android::nudge(step);
++                        return;
++                    }
++                }
+                 let held = ui::HeldInput::Key(event.physical_key);
+                 if event.state == ElementState::Released {
+                     if event.logical_key == Key::Named(NamedKey::Space) {
+@@ -534,6 +620,8 @@ impl ApplicationHandler for App {
                      );
                  }
                  let frame = self.ui.frame();
@@ -4098,7 +4363,7 @@ index a205785..7945f54 100644
                  if let Some(renderer) = &mut self.renderer {
                      let ime_rect = self.ui.text_search_rect().map(|[x, y, w, h]| {
                          let (scale, ox, oy) = renderer.geometry(ignore_safe_area);
-@@ -592,6 +637,68 @@ impl ApplicationHandler for App {
+@@ -592,6 +680,88 @@ impl ApplicationHandler for App {
      }
  }
  impl App {
@@ -4110,6 +4375,11 @@ index a205785..7945f54 100644
 +            return;
 +        }
 +        self.dualscreen_at = now + Duration::from_millis(50);
++        // 面板一开，浮层就该自己收掉：那时候上屏在演存档/设置，
++        // 下屏还挂着一张对话记录只会挡住「上屏打开了面板」这句提示。
++        if self.ui.view != View::Play {
++            self.ui.set_subscreen_history(false);
++        }
 +        let panel = self.ui.dualscreen_panel();
 +        if let Err(error) = crate::dualscreen::android::send(&panel) {
 +            // 典型原因是副屏没挂上（单屏设备）。只在第一次抱怨，避免每 50ms 刷屏。
@@ -4126,6 +4396,17 @@ index a205785..7945f54 100644
 +        for command in crate::dualscreen::android::take() {
 +            // 十字键先分流：它要的是「移动光标」，和 Advance/Rollback 不是一回事。
 +            if let Some(key) = command.arrow() {
++                // 浮层开着时上下不是「移动光标」，是滚那张列表。
++                if self.ui.subscreen_history
++                    && matches!(command, Cmd::Up | Cmd::Down)
++                {
++                    crate::dualscreen::android::nudge(if command == Cmd::Up {
++                        -1.
++                    } else {
++                        1.
++                    });
++                    continue;
++                }
 +                let signal = self.ui.key_pressed(&key);
 +                self.signal(signal, events);
 +                continue;
@@ -4145,6 +4426,11 @@ index a205785..7945f54 100644
 +                // 下屏在面板态只留一个「返回」：上屏开着存档/设置，玩家
 +                // 总不能为了退出来再去摸机器上的实体键。
 +                Cmd::Back => Action::Back,
++                // 历史浮层画在下屏，上屏不动——所以这里只改一个开关，不派 `Action`。
++                Cmd::History(open) => {
++                    self.ui.set_subscreen_history(open);
++                    continue;
++                }
 +                Cmd::Theme(theme) => {
 +                    if self.ui.settings.subscreen_theme != theme {
 +                        self.ui.settings.subscreen_theme = theme;
@@ -4154,7 +4440,6 @@ index a205785..7945f54 100644
 +                    }
 +                    continue;
 +                }
-+                Cmd::Open(Target::History) => Action::Open(View::History),
 +                Cmd::Open(Target::Pause) => Action::Open(View::Pause),
 +                Cmd::Open(Target::Save) => Action::Open(View::Save),
 +                Cmd::Open(Target::Load) => Action::Open(View::Load),
@@ -4167,7 +4452,7 @@ index a205785..7945f54 100644
      #[cfg(target_os = "android")]
      fn android_back(&mut self, events: &ActiveEventLoop) {
          if !self.original_audio.ready {return;}
-@@ -715,6 +822,31 @@ impl App {
+@@ -715,6 +885,31 @@ impl App {
      fn android_touch(&mut self, touch: winit::event::Touch, events: &ActiveEventLoop) {
          use crate::touch::{Area, Phase};
          use winit::event::TouchPhase;
@@ -4199,7 +4484,7 @@ index a205785..7945f54 100644
          let Some(renderer) = self.renderer.as_ref() else {
              return;
          };
-@@ -853,6 +985,36 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
+@@ -853,6 +1048,36 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
      }
  }
  
@@ -4236,7 +4521,7 @@ index a205785..7945f54 100644
  // Android synchronously waits for lifecycle acknowledgements. Keep polling while
  // the 100k-node story and direction indexes are being prepared on a worker.
  #[cfg(target_os = "android")]
-@@ -894,6 +1056,7 @@ impl ApplicationHandler for AndroidStartup {
+@@ -894,6 +1119,7 @@ impl ApplicationHandler for AndroidStartup {
              if BACK_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
                  game.android_back(events);
              }
@@ -4244,7 +4529,7 @@ index a205785..7945f54 100644
              if let Some(renderer) = &game.renderer { renderer.window.request_redraw(); }
              return;
          }
-@@ -975,3 +1138,96 @@ fn android_main(app: android_activity::AndroidApp) {
+@@ -975,3 +1201,96 @@ fn android_main(app: android_activity::AndroidApp) {
          eprintln!("CLANNAD startup: {error:#}");
      }
  }
@@ -4274,7 +4559,7 @@ index a205785..7945f54 100644
 +#[cfg(target_os = "android")]
 +impl App {
 +    fn pad_command(&mut self, touch: &winit::event::Touch) -> Option<crate::dualscreen::Cmd> {
-+        use crate::dualscreen::{Cmd, Target};
++        use crate::dualscreen::Cmd;
 +        use winit::event::TouchPhase;
 +        // 上一次真正发出指令的时刻。`None` = 已经回中，随时可以再推。
 +        static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -4302,7 +4587,7 @@ index a205785..7945f54 100644
 +        } else if y > 0.55 {
 +            Some(Cmd::Advance)
 +        } else if y < -0.55 {
-+            Some(Cmd::Open(Target::History))
++            Some(Cmd::History(true))
 +        } else if x < -0.55 {
 +            Some(Cmd::Rollback)
 +        } else if x > 0.55 {
@@ -4408,7 +4693,7 @@ index 7805821..a1b1174 100644
              wheel_advance: true,
              bindings: Default::default(),
 diff --git a/src/ui.rs b/src/ui.rs
-index 00cc3a4..fe1127c 100644
+index 00cc3a4..75410b4 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -25,6 +25,7 @@ mod extras;
@@ -4419,7 +4704,29 @@ index 00cc3a4..fe1127c 100644
  mod fonts;
  mod history;
  mod menu;
-@@ -1183,6 +1184,15 @@ impl Ui {
+@@ -164,6 +165,12 @@ pub struct Ui {
+     pub speed: f32,
+     pub automatic: bool,
+     pub hidden: bool,
++    /// 下屏的历史浮层是否开着。它画在 Java 那边，上屏继续演出；
++    /// 状态放在这里是因为**实体 SELECT 键**也要能开它，而那个键走的是上屏。
++    pub subscreen_history: bool,
++    /// 浮层状态变一次加一。下屏拿它区分「这是新命令」和「你本地已经知道了」，
++    /// 免得触屏刚点开、下一份快照又把它按回去。
++    pub subscreen_history_seq: u32,
+     line_started: Instant,
+     reveal_all: bool,
+     line_completed_ms: Option<u64>,
+@@ -303,6 +310,8 @@ impl Ui {
+             speed: settings.text_speed,
+             automatic: false,
+             hidden: false,
++            subscreen_history: false,
++            subscreen_history_seq: 0,
+             line_started: Instant::now(),
+             reveal_all: false,
+             line_completed_ms: None,
+@@ -1183,6 +1192,26 @@ impl Ui {
          self.view == View::Play && !self.menu.closing()
      }
  
@@ -4432,10 +4739,21 @@ index 00cc3a4..fe1127c 100644
 +        self.settings.subscreen_reader && crate::dualscreen::ready()
 +    }
 +
++    /// 改下屏历史浮层的开合，并让序号前进一格。
++    ///
++    /// 只有**真的变了**才加序号：Java 那边按序号判断要不要照做，
++    /// 没变也加会让它每帧都重置一次滚动位置。
++    pub fn set_subscreen_history(&mut self, open: bool) {
++        if self.subscreen_history != open {
++            self.subscreen_history = open;
++            self.subscreen_history_seq = self.subscreen_history_seq.wrapping_add(1);
++        }
++    }
++
      #[cfg(target_os = "android")]
      pub fn defer_dialogue_touch_press(&self) -> bool {
          self.view == View::Play
-@@ -1788,6 +1798,9 @@ impl Ui {
+@@ -1788,6 +1817,9 @@ impl Ui {
              if self.view == View::Play
                  && !self.menu.closing()
                  && !self.hidden
@@ -4445,7 +4763,7 @@ index 00cc3a4..fe1127c 100644
                  && self.director.state.window.opacity(self.director.now_ms) > 0.
              {
                  let quad_start = f.quads.len();
-@@ -2041,7 +2054,8 @@ impl Ui {
+@@ -2041,7 +2073,8 @@ impl Ui {
                  }
              }
          }
@@ -4457,10 +4775,10 @@ index 00cc3a4..fe1127c 100644
          if self.view == View::Play
 diff --git a/src/ui/dualscreen.rs b/src/ui/dualscreen.rs
 new file mode 100644
-index 0000000..3e8a771
+index 0000000..3701337
 --- /dev/null
 +++ b/src/ui/dualscreen.rs
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,199 @@
 +//! 把 `Ui` 的内部状态压成一份副屏能独立绘制的快照。
 +//!
 +//! 不复用 `frame()`：`Frame` 是喂给 wgpu 的绘制列表（坐标 + 颜色），
@@ -4494,6 +4812,9 @@ index 0000000..3e8a771
 +            theme: self.settings.subscreen_theme.key().to_owned(),
 +            hue: tint.map(|tint| tint.hue),
 +            luminance: tint.map(|tint| tint.lum),
++            chroma: tint.map(|tint| tint.chroma),
++            history_open: self.subscreen_history,
++            history_seq: self.subscreen_history_seq,
 +            skipping: self.skipping,
 +            automatic: self.automatic,
 +            ..Panel::default()
