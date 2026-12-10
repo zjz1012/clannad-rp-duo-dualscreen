@@ -262,6 +262,33 @@ python packaging/android/build.py --debug-key
 只推 `bgm/wav/koe/op00.wmv` 约 2.25GB；`g00/` 2.6GB 不必推（原版美术才用，默认重绘）。
 核验会逐首核对帧数/采样率/声道，**Steam Siglus 版全部通过**。
 
+## 发布物：为什么仓库里没有 APK
+
+| 物 | 体积 | 在哪 |
+|---|---|---|
+| `patch/dualscreen.patch` | 219 KB | **仓库里，唯一需要分发的东西** |
+| 可安装 APK | 2.37 GB | 不进仓库 |
+
+APK 里 2.21 GB 是 `assets/standard-*.bin`（原版素材转出来的美术 bank，`ZIP_STORED` 不压缩），
+真正改动的只有 `classes.dex`（73 KB）与 `lib/arm64-v8a/libclannad_remake.so`（184 MB）。
+GitHub 单文件上限 100 MB、Release 单附件 2 GB，两个都过不去；素材本身也不该由本仓库分发。
+
+本地那一份构建产物（`build.py --debug-key` 签名，签名与官方版不同，覆盖安装前要先卸载官方版）：
+
+```
+clannad-remake-v2.1.1-android-arm64-debug.apk
+2,372,237,521 字节
+sha256 1f797fea920a9e036404d0cdd5bb2175a4702c5b62c9a43df60c7310b49c2f68
+```
+
+要得到同样的包：按上面「复现」跑一遍 `build.py --debug-key`，素材自备 Steam 版。
+
+试过但**不成**的路：只发「dex + so」的 141 MB 载荷、再用脚本合进同版本 APK。
+`zipfile` 重建 2.3 GB 包后 `zipalign` 直接打不开（`Unable to open ... for verification`），
+`apksigner` 报 `offset + size > source size`（内部按 int32 算块长，条目偏移超过 2 GiB 就溢出）；
+对照实验里官方包能正常重签，说明是「重建丢了每条的 `0xd935` 对齐 extra」而不是体积。
+细节见 [`notes/2026-12-11.md`](notes/2026-12-11.md) 第四轮。
+
 ## 版权
 
 CLANNAD © VISUAL ARTS / Key。本仓库只含补丁与文字结论，不含游戏本体或官方素材。
