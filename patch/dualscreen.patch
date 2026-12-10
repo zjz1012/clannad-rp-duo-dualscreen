@@ -156,10 +156,10 @@ index fabca70..c6a7a83 100644
          super.onDestroy();
 diff --git a/packaging/android/Subscreen.java b/packaging/android/Subscreen.java
 new file mode 100644
-index 0000000..1b2ef24
+index 0000000..ae7e99e
 --- /dev/null
 +++ b/packaging/android/Subscreen.java
-@@ -0,0 +1,1516 @@
+@@ -0,0 +1,1520 @@
 +package org.springhill.clannadremake;
 +
 +import android.app.Presentation;
@@ -591,6 +591,9 @@ index 0000000..1b2ef24
 +                if (!nextLine.equals(lineId)) {
 +                    lineId = nextLine;
 +                    scroll = 0f;
++                    // 剧情往前走了：浮层里那几条已经过期，再开着会让人以为
++                    // 自己停在旧的位置。用实体键推进时尤其明显。
++                    historyOpen = false;
 +                }
 +                // 场景色相可以缺席（标题、读盘点还没画过背景）；缺席时守住上一帧的纸色，
 +                // 别让下屏在转场中间闪一下默认蓝。
@@ -629,7 +632,8 @@ index 0000000..1b2ef24
 +                    armed = -1;
 +                }
 +                boolean story = "story".equals(mode) || "choice".equals(mode);
-+                if (!story) historyOpen = false;
++                // 选项页也要收掉浮层：那一刻玩家唯一该看的就是选项。
++                if (!"story".equals(mode)) historyOpen = false;
 +                if (story) {
 +                    frozen = false;
 +                    heldSpeaker = speaker;
