@@ -55,6 +55,7 @@
 | 页面 | 十字键 / 摇杆 | 实现 |
 |---|---|---|
 | 标题 / 暂停 / 存档 / 设置 / **选项** | 移动光标 | 翻成 `ArrowUp/Down/Left/Right` 喂回 `ui.key_pressed`，和键盘同一个入口 |
+| 选项态按 A | 确认当前高亮项 | 走 `key_pressed(Enter)` → 上游 `choice_key`；它要求先有焦点，推进键不会误选 |
 | 剧情正文 | 上=历史、下/右=推进、左=回滚 | 原有语义 |
 
 去抖用 220ms 时间窗口（收到回中立刻清零），不靠「必须看到回中」——那条事件会丢，
@@ -90,7 +91,7 @@
 | `src/bindings.rs` | 修上游缺陷：Android 的 Enter 是 `Character("\n")`，原逻辑把它滤掉 |
 | `src/lib.rs` | 挂 `alog` 模块 |
 | `src/settings.rs` | `subscreen_reader` 开关 + `SubscreenTheme`（自动 / 固定雾蓝 / 夜间），随 `settings.json` 持久化 |
-| `src/ui.rs` | `subscreen_reading()` 门禁：副屏真画出过一帧才隐藏上屏的对白、选项与九键 |
+| `src/ui.rs` | `subscreen_reading()` 门禁：副屏真画出过一帧才隐藏上屏的对白与九键；选项另用 `subscreen_shows_choices()`，多要求「真有选项」 |
 | `src/render/textures.rs` | 场景色相指纹：贴图首次上传时算一次（64×36 采样），按资源名缓存，之后零成本 |
 | `src/render/textures/originals.rs` | 原版 G00 素材走的是另一条解码路径，指纹在这里补算 |
 | `src/render/hd_art.rs` | `path()` 从 `cfg(debug_assertions)` 放开——生产包也要靠它反查资源名 |

@@ -158,10 +158,10 @@ index fabca70..0c8efea 100644
          super.onDestroy();
 diff --git a/packaging/android/Subscreen.java b/packaging/android/Subscreen.java
 new file mode 100644
-index 0000000..0921cf5
+index 0000000..8987986
 --- /dev/null
 +++ b/packaging/android/Subscreen.java
-@@ -0,0 +1,1684 @@
+@@ -0,0 +1,1686 @@
 +package org.springhill.clannadremake;
 +
 +import android.app.Presentation;
@@ -632,8 +632,10 @@ index 0000000..0921cf5
 +                if (panel.has("bl") && !panel.isNull("bl")) {
 +                    sceneLum = (float) panel.optDouble("bl", sceneLum);
 +                }
-+                if (panel.has("ch") && !panel.isNull("ch")) {
-+                    sceneChroma = (float) panel.optDouble("ch", sceneChroma);
++                // 本色浓度。键是 `cr`：`ch` 是选项数组，两者曾撞名，
++                // 结果选项永远解析失败（JSON 里后写的浮点数把数组顶掉）。
++                if (panel.has("cr") && !panel.isNull("cr")) {
++                    sceneChroma = (float) panel.optDouble("cr", sceneChroma);
 +                }
 +                recolorIfNeeded();
 +                choices.clear();
@@ -2075,10 +2077,10 @@ index e957e4b..c3b7aa1 100644
          }
 diff --git a/src/dualscreen.rs b/src/dualscreen.rs
 new file mode 100644
-index 0000000..045b495
+index 0000000..bf4217a
 --- /dev/null
 +++ b/src/dualscreen.rs
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,365 @@
 +//! 副屏面板协议。
 +//!
 +//! 双屏版的边界很窄：上屏（display 1）仍然由 Rust 的 wgpu 渲染器独占，
@@ -2165,7 +2167,12 @@ index 0000000..045b495
 +    pub luminance: Option<f32>,
 +    /// 当前场景的「本色浓度」（0..1）：最浓那两成的平均饱和度。
 +    /// 下屏拿它决定染多深——灰雨场不该被强行染成某个色相。
-+    #[serde(rename = "ch", skip_serializing_if = "Option::is_none")]
++    ///
++    /// 键是 `cr` 不是 `ch`：`ch` 已经被上面的 `choices` 占了。同一个结构体里
++    /// 两个字段用同一个 serde 名，`to_string` **不报错**，只是在 JSON 里写出
++    /// 两个同名键；`JSON.parse` 保留最后一个 ⇒ 选项数组会被这个浮点数顶掉，
++    /// 下屏永远收到空选项，而选项区在上屏又已被副屏接管 ⇒ 两屏都没有选项。
++    #[serde(rename = "cr", skip_serializing_if = "Option::is_none")]
 +    pub chroma: Option<f32>,
 +    /// 下屏的历史浮层该不该开着。
 +    ///
@@ -2201,8 +2208,57 @@ index 0000000..045b495
 +impl Panel {
 +    /// 编成单行 JSON。失败时返回空对象，副屏宁可空白也不能让游戏崩。
 +    pub fn encode(&self) -> String {
-+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
++        let json = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned());
++        debug_assert!(
++            !has_duplicate_keys(&json),
++            "Panel 里有两个字段用了同一个 serde 名：{json}"
++        );
++        json
 +    }
++}
++
++/// 顶层键里有没有重名。
++///
++/// serde 允许两个字段取同一个序列化名，`to_string` 一声不吭地写出两个同名键，
++/// 而解析方（`org.json`）只保留最后一个。这种错在真机上的表现是「某个字段
++/// 永远是空/默认值」，没有任何日志，只能靠这条断言在开发期揪出来。
++///
++/// 只认**第一层**的键：`history` 里每一条都有 `w`/`t`，按名字去重会误报。
++fn has_duplicate_keys(json: &str) -> bool {
++    let bytes = json.as_bytes();
++    let mut seen = std::collections::HashSet::new();
++    let mut depth = 0u32;
++    let mut i = 0;
++    while i < bytes.len() {
++        match bytes[i] {
++            b'{' | b'[' => {
++                depth += 1;
++                i += 1;
++            }
++            b'}' | b']' => {
++                depth = depth.saturating_sub(1);
++                i += 1;
++            }
++            b'"' => {
++                let start = i + 1;
++                let mut end = start;
++                while end < bytes.len() {
++                    match bytes[end] {
++                        b'\\' => end += 2,
++                        b'"' => break,
++                        _ => end += 1,
++                    }
++                }
++                // 第一层里「字符串后面紧跟冒号」就是键。
++                if depth == 1 && bytes.get(end + 1) == Some(&b':') && !seen.insert(&json[start..end]) {
++                    return true;
++                }
++                i = end + 1;
++            }
++            _ => i += 1,
++        }
++    }
++    false
 +}
 +
 +/// 副屏可以主动拉起的面板。上游的 `Action` 有几十个分支，
@@ -4237,7 +4293,7 @@ index c57182a..378463c 100644
 +    }
 +}
 diff --git a/src/runtime.rs b/src/runtime.rs
-index a205785..b4b29e9 100644
+index a205785..918da80 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
 @@ -106,6 +106,9 @@ struct App {
@@ -4363,7 +4419,7 @@ index a205785..b4b29e9 100644
                  if let Some(renderer) = &mut self.renderer {
                      let ime_rect = self.ui.text_search_rect().map(|[x, y, w, h]| {
                          let (scale, ox, oy) = renderer.geometry(ignore_safe_area);
-@@ -592,6 +680,88 @@ impl ApplicationHandler for App {
+@@ -592,6 +680,97 @@ impl ApplicationHandler for App {
      }
  }
  impl App {
@@ -4414,7 +4470,16 @@ index a205785..b4b29e9 100644
 +            let options = self.ui.director.choice_options().len();
 +            let action = match command {
 +                // 选项界面里点正文不该推进：那会把玩家的选择吞掉。
-+                Cmd::Advance if options > 0 => continue,
++                //
++                // 但「吞掉」也不能等于「没反应」：上屏的选项区此时已经让位给副屏，
++                // 玩家手里只剩 A。直接丢掉就会变成按什么都没用。
++                // 这里改走 `key_pressed(Enter)`——上游的确认路径（`choice_key`），
++                // 它要求先有焦点（按过十字键）才接受，所以不会误选。
++                Cmd::Advance if options > 0 => {
++                    let signal = self.ui.key_pressed(&Key::Named(NamedKey::Enter));
++                    self.signal(signal, events);
++                    continue;
++                }
 +                Cmd::Advance => Action::Advance,
 +                Cmd::Rollback => Action::Rollback,
 +                Cmd::Up | Cmd::Down | Cmd::Left | Cmd::Right => continue,
@@ -4452,7 +4517,7 @@ index a205785..b4b29e9 100644
      #[cfg(target_os = "android")]
      fn android_back(&mut self, events: &ActiveEventLoop) {
          if !self.original_audio.ready {return;}
-@@ -715,6 +885,31 @@ impl App {
+@@ -715,6 +894,31 @@ impl App {
      fn android_touch(&mut self, touch: winit::event::Touch, events: &ActiveEventLoop) {
          use crate::touch::{Area, Phase};
          use winit::event::TouchPhase;
@@ -4484,7 +4549,7 @@ index a205785..b4b29e9 100644
          let Some(renderer) = self.renderer.as_ref() else {
              return;
          };
-@@ -853,6 +1048,36 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
+@@ -853,6 +1057,36 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
      }
  }
  
@@ -4521,7 +4586,7 @@ index a205785..b4b29e9 100644
  // Android synchronously waits for lifecycle acknowledgements. Keep polling while
  // the 100k-node story and direction indexes are being prepared on a worker.
  #[cfg(target_os = "android")]
-@@ -894,6 +1119,7 @@ impl ApplicationHandler for AndroidStartup {
+@@ -894,6 +1128,7 @@ impl ApplicationHandler for AndroidStartup {
              if BACK_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
                  game.android_back(events);
              }
@@ -4529,7 +4594,7 @@ index a205785..b4b29e9 100644
              if let Some(renderer) = &game.renderer { renderer.window.request_redraw(); }
              return;
          }
-@@ -975,3 +1201,96 @@ fn android_main(app: android_activity::AndroidApp) {
+@@ -975,3 +1210,96 @@ fn android_main(app: android_activity::AndroidApp) {
          eprintln!("CLANNAD startup: {error:#}");
      }
  }
@@ -4693,7 +4758,7 @@ index 7805821..a1b1174 100644
              wheel_advance: true,
              bindings: Default::default(),
 diff --git a/src/ui.rs b/src/ui.rs
-index 00cc3a4..75410b4 100644
+index 00cc3a4..4c39c16 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -25,6 +25,7 @@ mod extras;
@@ -4726,7 +4791,7 @@ index 00cc3a4..75410b4 100644
              line_started: Instant::now(),
              reveal_all: false,
              line_completed_ms: None,
-@@ -1183,6 +1192,26 @@ impl Ui {
+@@ -1183,6 +1192,37 @@ impl Ui {
          self.view == View::Play && !self.menu.closing()
      }
  
@@ -4737,6 +4802,17 @@ index 00cc3a4..75410b4 100644
 +    /// 根本不可见，那时上屏已经关了文字，玩家就什么都看不到。
 +    pub fn subscreen_reading(&self) -> bool {
 +        self.settings.subscreen_reader && crate::dualscreen::ready()
++    }
++
++    /// 下屏此刻是不是**真的**会把选项卡片画出来。
++    ///
++    /// 比 [`Self::subscreen_reading`] 多一个条件：手上得真有选项。
++    /// 上屏让位给副屏这事对正文是无害的（正文一直在，副屏画得出来就有），
++    /// 但选项不行——两屏同时不画就是死局：玩家没有可选的东西，
++    /// `Advance` 又只在「没有待选项」时才推进，只能重启。所以这里
++    /// 要求「有选项」才敢把上屏的选项区收起来。
++    pub fn subscreen_shows_choices(&self) -> bool {
++        self.subscreen_reading() && !self.director.choice_options().is_empty()
 +    }
 +
 +    /// 改下屏历史浮层的开合，并让序号前进一格。
@@ -4753,7 +4829,7 @@ index 00cc3a4..75410b4 100644
      #[cfg(target_os = "android")]
      pub fn defer_dialogue_touch_press(&self) -> bool {
          self.view == View::Play
-@@ -1788,6 +1817,9 @@ impl Ui {
+@@ -1788,6 +1828,9 @@ impl Ui {
              if self.view == View::Play
                  && !self.menu.closing()
                  && !self.hidden
@@ -4763,13 +4839,15 @@ index 00cc3a4..75410b4 100644
                  && self.director.state.window.opacity(self.director.now_ms) > 0.
              {
                  let quad_start = f.quads.len();
-@@ -2041,7 +2073,8 @@ impl Ui {
+@@ -2041,7 +2084,10 @@ impl Ui {
                  }
              }
          }
 -        if !self.menu.closing() {
 +        // 选项同理：副屏接管后由副屏画，两屏同时显示会让玩家以为要各选一次。
-+        if !self.menu.closing() && !self.subscreen_reading() {
++        // 但门禁要比正文更严——`subscreen_shows_choices` 额外要求「真有选项」，
++        // 否则选项区一旦因为别的原因在下屏没画出来，两屏就同时是空的。
++        if !self.menu.closing() && !self.subscreen_shows_choices() {
              self.draw_choices(&mut f);
          }
          if self.view == View::Play
