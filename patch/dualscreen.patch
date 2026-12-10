@@ -82,23 +82,29 @@ index 316d780..2e8689d 100644
                      format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
                  hashes.push_str(&format!("({name:?}, {hash:?}),\n"));
 diff --git a/packaging/android/GameActivity.java b/packaging/android/GameActivity.java
-index fabca70..2121f75 100644
+index fabca70..c6a7a83 100644
 --- a/packaging/android/GameActivity.java
 +++ b/packaging/android/GameActivity.java
-@@ -27,6 +27,12 @@ public final class GameActivity extends NativeActivity {
+@@ -27,6 +27,18 @@ public final class GameActivity extends NativeActivity {
      static native void closeHdZip(long archive);
      static native void selectOriginalDirectory(String tree, boolean accelerate);
      static native byte[] openingPortrait();
 +    /** 下屏点击回传。语义指令由 Rust 侧解析并复用手柄/触屏的 Action 通路。 */
 +    static native void subscreenCommand(String command);
++    /**
++     * 副屏就绪回报。只有下屏真的画出过一帧才置 true，上屏靠它决定要不要让位。
++     * 单屏机上永远收不到 true，所以上屏必须保持原样。
++     */
++    static native void subscreenReady(boolean ready);
 +    private final Subscreen subscreen = new Subscreen(this);
 +    /** Rust 每帧推来的面板快照。 */
 +    public void updateSubscreen(String panel) { subscreen.update(panel); }
 +    void subscreenTap(String command) { subscreenCommand(command); }
++    void notifySubscreenReady(boolean ready) { subscreenReady(ready); }
      private final OriginalAudio originalAudio = new OriginalAudio(this);
      public String openingAudioTool() { return getApplicationInfo().nativeLibraryDir + "/libclannad_op_audio.so"; }
      public String listOriginalResources(String uri, boolean artwork) throws Exception { return originalAudio.list(uri, artwork); }
-@@ -101,6 +107,7 @@ public final class GameActivity extends NativeActivity {
+@@ -101,6 +113,7 @@ public final class GameActivity extends NativeActivity {
          });
          window.getDecorView().requestApplyInsets();
          window.getDecorView().post(this::enterFullscreen);
@@ -106,7 +112,7 @@ index fabca70..2121f75 100644
      }
  
      private void enterFullscreen() {
-@@ -130,10 +137,41 @@ public final class GameActivity extends NativeActivity {
+@@ -130,10 +143,41 @@ public final class GameActivity extends NativeActivity {
          requestBack();
      }
  
@@ -150,25 +156,29 @@ index fabca70..2121f75 100644
          super.onDestroy();
 diff --git a/packaging/android/Subscreen.java b/packaging/android/Subscreen.java
 new file mode 100644
-index 0000000..2c3adb4
+index 0000000..1b2ef24
 --- /dev/null
 +++ b/packaging/android/Subscreen.java
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,1516 @@
 +package org.springhill.clannadremake;
 +
 +import android.app.Presentation;
 +import android.content.Context;
 +import android.graphics.Canvas;
++import android.graphics.LinearGradient;
 +import android.graphics.Paint;
++import android.graphics.Path;
 +import android.graphics.RectF;
++import android.graphics.Shader;
 +import android.graphics.Typeface;
 +import android.graphics.drawable.ColorDrawable;
 +import android.hardware.display.DisplayManager;
-+import android.os.Bundle;
++import android.os.SystemClock;
 +import android.text.Layout;
 +import android.text.SpannableString;
 +import android.text.StaticLayout;
 +import android.text.TextPaint;
++import android.text.TextUtils;
 +import android.text.style.ForegroundColorSpan;
 +import android.util.Log;
 +import android.view.Display;
@@ -192,6 +202,11 @@ index 0000000..2c3adb4
 + * <p>窗口必须带 {@link WindowManager.LayoutParams#FLAG_NOT_FOCUSABLE}：
 + * NativeActivity 一旦失去焦点，winit 会把 surface 当成 occluded 停止出帧，
 + * 副屏反而把主屏弄黑。
++ *
++ * <p><b>上屏让位的前提</b>：只有本类的 View 真的画出过一帧，才回调
++ * {@code GameActivity.notifySubscreenReady(true)}。Rust 侧拿到这个信号才敢关掉
++ * 上屏的对白框——「Presentation 挂上了但副屏根本不显示」的机型不少，
++ * 只看挂载成功就关字，等于让玩家失明。
 + */
 +final class Subscreen implements DisplayManager.DisplayListener {
 +    private static final String TAG = "CLANNAD_SUBSCREEN";
@@ -213,6 +228,8 @@ index 0000000..2c3adb4
 +    private String latest = "{}";
 +    /** 已有一帧在排队等 UI 线程处理，期间不再重复投递。 */
 +    private boolean pending;
++    /** 副屏是否真的画出过内容（决定上屏让不让位）。 */
++    private boolean ready;
 +
 +    Subscreen(GameActivity activity) {
 +        this.activity = activity;
@@ -258,6 +275,14 @@ index 0000000..2c3adb4
 +        activity.getWindow().getDecorView().post(this::attach);
 +    }
 +
++    /** 副屏状态回传。只有状态真翻转才跨 JNI，别拖累绘制线程。 */
++    private void publishReady(boolean value) {
++        if (ready == value) return;
++        ready = value;
++        trace("ready=" + value);
++        activity.notifySubscreenReady(value);
++    }
++
 +    /** Rust 侧 {@code updateSubscreen} 的落点。可能来自任意线程，20 Hz。 */
 +    void update(String json) {
 +        if (json == null || json.isEmpty()) return;
@@ -298,10 +323,10 @@ index 0000000..2c3adb4
 +        trace("attach: target display " + target.getDisplayId());
 +        dismiss();
 +        try {
-+            PanelView panel = new PanelView(activity);
++            PanelView panel = new PanelView(activity, this);
 +            Presentation next = new Presentation(activity, target);
 +            next.getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
-+            next.getWindow().setBackgroundDrawable(new ColorDrawable(0xFF0A1424));
++            next.getWindow().setBackgroundDrawable(new ColorDrawable(PanelView.PAPER));
 +            next.setContentView(panel);
 +            view = panel;
 +            next.show();
@@ -314,6 +339,7 @@ index 0000000..2c3adb4
 +        } catch (RuntimeException error) {
 +            // 单屏设备、或厂商禁止创建 presentation：直接放弃，不影响主屏。
 +            Log.e(TAG, "presentation failed: " + error, error);
++            publishReady(false);
 +        }
 +    }
 +
@@ -336,6 +362,8 @@ index 0000000..2c3adb4
 +        presentation = null;
 +        view = null;
 +        attachedDisplay = Display.INVALID_DISPLAY;
++        // 窗口没了，上屏必须立刻把阅读界面接回去，否则玩家一个字都看不到。
++        publishReady(false);
 +    }
 +
 +    @Override
@@ -353,64 +381,193 @@ index 0000000..2c3adb4
 +        if (displayId == attachedDisplay && view != null) view.invalidate();
 +    }
 +
-+    /** 副屏上的绘制与点击。所有尺寸都从屏幕短边推出来，适配不同副屏分辨率。 */
++    /**
++     * 副屏上的绘制与点击。
++     *
++     * <p>版式：顶栏 12%（章节 / 日期）、阅读区 72%、底栏 16%。阅读区里放一张抬起的
++     * 「纸」——正文顶部对齐、上一句与推进箭头压在纸底。纸的边框用本体那张卡片的
++     * 颜色（{@code #C9D5DD}），空白才像版面而不是没画完。
++     *
++     * <p>所有尺寸都从 {@code min(宽, 高) / 480} 推出来：1280×960 时 1u = 2px，
++     * 换一台副屏分辨率不用改一个数字。
++     */
 +    private static final class PanelView extends View {
-+        private static final int BACKDROP = 0xFF0A1424;
-+        private static final int INK = 0xFFF2F6FE;
-+        private static final int UNREAD = 0xFF7C8FA8;
-+        private static final int SPEAKER = 0xFFDFEBFF;
-+        private static final int ACCENT = 0xFFB3D1F7;
-+        private static final int PANEL = 0xFF152238;
-+        private static final int DIM = 0xFF8FA6C0;
-+        /** 未激活选项的卡片底色与描边：要能看出「这是一排可以点的方块」。 */
-+        private static final int CARD = 0xFF1B2C46;
-+        private static final int EDGE = 0xFF2C4666;
++        /** 窗口底色。真正的纸面由 {@link #recolor()} 现算，这里只是第一帧的兜底。 */
++        static final int PAPER = 0xFFE5EBF1;
++        /**
++         * 主题色。默认值等同「固定雾蓝」，{@link #recolor()} 按主题 + 场景色相覆盖。
++         *
++         * <p>这些不能在绘制里写死：纸色要跟着上屏那幅画的色相走，而色相每场都不同。
++         */
++        private int cPaper = 0xFFE5EBF1;
++        private int cPaper2 = 0xFFC9D5E2;
++        private int cSheet = 0xFFEEF2F6;
++        private int cSheetEdge = 0xFFC9D5DD;
++        private int cInk = 0xFF293F53;
++        /** 打字机还没露出来的字。要比正文浅，又不能浅到看不出还有下文。 */
++        private int cUnread = 0xFFA3B3C4;
++        private int cMuted = 0xFF566D81;
++        private int cAccent = 0xFF416A8B;
++        private int cLine = 0xFFB9C7D4;
++        private int cBar = 0xFFD8E1EA;
++        private int cBarEdge = 0xFFAEBBCC;
++        private int cSelected = 0xFFCBDCE9;
++
++        /** 版式常量，单位是 u。1280×960 上 ×2 就是真机像素。 */
++        private static final float META_H = 57.5f;
++        private static final float META_PAD = 38.5f;
++        private static final float META_FONT = 13f;
++        private static final float PAGE_TOP = 16f;
++        private static final float PAGE_SIDE = 27f;
++        private static final float PAGE_BOTTOM = 17f;
++        private static final float PAGE_PAD_X = 27f;
++        private static final float PAGE_PAD_TOP = 22f;
++        private static final float SPEAKER_FONT = 17f;
++        private static final float BODY_FONT = 23f;
++        private static final float BODY_MIN = 15f;
++        private static final float SECONDARY_FONT = 15f;
++        private static final float PREV_FONT = 14f;
++        private static final float BAR_H = 77f;
++        private static final float BAR_FONT = 13f;
++        private static final float ICON = 20f;
++        private static final float OPTION_H = 52f;
++        private static final float OPTION_FONT = 18f;
++        private static final float OPTION_GAP = 9f;
++
++        private static final String[] BAR_LABELS = {"历史", "自动", "快进", "存读档", "菜单"};
++        private static final String[] BAR_COMMANDS = {"history", "auto", "skip", "save", "menu"};
++        private static final int[] BAR_ICONS = {0, 1, 2, 3, 4};
++        /** 上屏开着面板时，底栏只剩这一格。 */
++        private static final String[] BACK_LABELS = {"返回阅读"};
++        private static final String[] BACK_COMMANDS = {"back"};
++        private static final int[] BACK_ICONS = {5};
 +
 +        private final GameActivity activity;
-+        private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-+        private final TextPaint label = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++        private final Subscreen owner;
++        private final TextPaint ink = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++        private final TextPaint quiet = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++        private final TextPaint accent = new TextPaint(Paint.ANTI_ALIAS_FLAG);
 +        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-+        private final Paint rule = new Paint(Paint.ANTI_ALIAS_FLAG);
 +        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-+        private final RectF body = new RectF();
-+        private final List<RectF> rows = new ArrayList<>();
++        private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final RectF page = new RectF();
++        private final RectF bodyBox = new RectF();
++        private final RectF replay = new RectF();
++        private final List<RectF> options = new ArrayList<>();
++        private final RectF[] bar = new RectF[5];
++        /** 顶栏最右的纸色圆点，点一下换配色。 */
++        private final RectF themeDot = new RectF();
++        /** 当前底栏用哪一组标签 / 指令 / 图标。阅读态五项，面板态一项。 */
++        private String[] barLabels = BAR_LABELS;
++        private String[] barCommands = BAR_COMMANDS;
++        private int[] barIcons = BAR_ICONS;
++        private int barCount = BAR_LABELS.length;
 +        private final List<String> choices = new ArrayList<>();
++        private final Path path = new Path();
 +
 +        private String mode = "idle";
++        /** 纸面主题：`auto` 色相染纸 / `classic` 固定雾蓝 / `night` 深色页。 */
++        private String theme = "auto";
++        /** 当前场景主色相，负值表示这帧没算出来（沿用上一次的纸色）。 */
++        private float sceneHue = -1f;
++        /** 当前场景平均亮度。留作夜景判定，暂时只透传。 */
++        private float sceneLum = -1f;
++        private boolean recolored;
++        private String recoloredTheme = "";
++        private float recoloredHue = Float.NaN;
 +        private String speaker = "";
 +        private String content = "";
++        private String secondary = "";
++        private String previous = "";
++        private String chapter = "";
++        private String date = "";
 +        private int reveal;
 +        private int total;
 +        private int selected = -1;
++        /**
++         * 已经点过一次、等第二次点确认的选项。掌机上「点一下就换分支」太危险，
++         * 所以先点选中、再点确认——和方向键 + A 是同一个节奏。
++         */
++        private int armed = -1;
 +        /** 手指当前按下（尚未抬起确认）的选项行，-1 表示没有。 */
 +        private int pressIndex = -1;
-+        private String date = "";
-+        private String line = "";
++        /** 按下时落在哪个工具键上，-1 表示不是工具键。 */
++        private int pressBar = -1;
++        private boolean pressReplay;
++        /** 按下时落在右上角主题按钮上。 */
++        private boolean pressTheme;
++        /** 主题提示的起始时刻（uptimeMillis），0 表示还没点过。 */
++        private long themeToastAt;
++        private String themeToast = "";
++        /** 正文滚动偏移：只有缩到最小字号仍放不下时才 > 0。 */
++        private float scroll;
++        /** 本帧可滚动的最大距离，由 {@link #drawReading} 算好后给手势用。 */
++        private float maxScroll;
++        private float touchDownY;
++        private float touchLastY;
++        /** 本次手势已判定为滚动：抬手时不要再当成「点正文推进」。 */
++        private boolean dragging;
++        /** 当前节点 id：换了一句就把滚动复位，不能让人停在上句的中间。 */
++        private String lineId = "";
++        /** 历史列表：`{说话人, 正文}`，最新在最前。 */
++        private final List<String[]> historyRows = new ArrayList<>();
++        private boolean historyOpen;
++        private float historyScroll;
++        private float historyMaxScroll;
++        private final RectF historyBack = new RectF();
++        /** 历史条目排版缓存：16 条每帧重建 StaticLayout，低端 SoC 会被 GC 拖住。 */
++        private final List<StaticLayout> historyLayouts = new ArrayList<>();
++        private final List<Float> historyHeights = new ArrayList<>();
++        private int historyWidth = -1;
++        private float historySize;
++        private boolean historyDirty = true;
 +        private boolean skipping;
 +        private boolean automatic;
 +        private String notice = "等待游戏画面";
 +        /** 诊断用：上一次打日志时的正文，避免同一条反复刷。 */
 +        private String logged = "\u0000";
-+        /** 正文排版缓存：只有内容、可见字数、宽度或字号变化时才重建。 */
++        private boolean drew;
++        /**
++         * 上屏打开面板时，下屏不该变成一张白纸——玩家刚才还在读。
++         * 这里留住最后一帧阅读状态，面板期间原样回放并压一层纸色遮罩。
++         */
++        private boolean frozen;
++        private String heldSpeaker = "";
++        private String heldContent = "";
++        private String heldSecondary = "";
++        private String heldPrevious = "";
++        private String heldChapter = "";
++        private String heldDate = "";
++        private int heldReveal;
++        private int heldTotal;
++        private int heldSelected = -1;
++
++        /** 正文排版缓存：只有内容、可见字数、宽度、字号变化时才重建。 */
 +        private StaticLayout layout;
 +        private int layoutReveal = -1;
 +        private int layoutWidth = -1;
 +        private float layoutSize;
 +        private String layoutText = "";
++        /** 副语言行的排版缓存，键少一半：它没有逐字进度。 */
++        private StaticLayout secondaryLayout;
++        private int secondaryWidth = -1;
++        private float secondarySize;
++        private String secondaryText = "";
 +
-+        PanelView(GameActivity context) {
++        PanelView(GameActivity context, Subscreen owner) {
 +            super(context);
 +            this.activity = context;
-+            setBackgroundColor(BACKDROP);
++            this.owner = owner;
++            setBackgroundColor(cPaper);
 +            setClickable(true);
-+            text.setColor(INK);
-+            text.setTypeface(Typeface.create("serif", Typeface.NORMAL));
-+            label.setColor(DIM);
-+            label.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-+            fill.setStyle(Paint.Style.FILL);
-+            rule.setStyle(Paint.Style.FILL);
-+            rule.setColor(ACCENT);
-+            stroke.setStyle(Paint.Style.STROKE);
++            ink.setColor(cInk);
++            ink.setTypeface(Typeface.create("serif", Typeface.NORMAL));
++            quiet.setColor(cMuted);
++            quiet.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++            accent.setColor(cAccent);
++            accent.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
++            label.setColor(cLine);
++            label.setStyle(Paint.Style.STROKE);
 +        }
 +
 +        /** 解析 Rust 推来的面板。字段名与 {@code dualscreen::Panel} 的 serde 重命名一一对应。 */
@@ -420,25 +577,80 @@ index 0000000..2c3adb4
 +                mode = panel.optString("m", "idle");
 +                speaker = panel.optString("spk", "");
 +                content = panel.optString("txt", "");
++                secondary = panel.optString("ja", "");
++                previous = panel.optString("pv", "");
++                chapter = panel.optString("cd", "");
++                date = panel.optString("dt", "");
 +                reveal = panel.optInt("rv", 0);
 +                total = panel.optInt("tt", 0);
 +                selected = panel.has("sel") && !panel.isNull("sel") ? panel.optInt("sel", -1) : -1;
-+                date = panel.optString("dt", "");
-+                line = panel.optString("ln", "");
 +                skipping = panel.optBoolean("sk", false);
 +                automatic = panel.optBoolean("au", false);
++                theme = panel.optString("th", theme);
++                String nextLine = panel.optString("ln", "");
++                if (!nextLine.equals(lineId)) {
++                    lineId = nextLine;
++                    scroll = 0f;
++                }
++                // 场景色相可以缺席（标题、读盘点还没画过背景）；缺席时守住上一帧的纸色，
++                // 别让下屏在转场中间闪一下默认蓝。
++                if (panel.has("hu") && !panel.isNull("hu")) {
++                    sceneHue = (float) panel.optDouble("hu", sceneHue);
++                }
++                if (panel.has("bl") && !panel.isNull("bl")) {
++                    sceneLum = (float) panel.optDouble("bl", sceneLum);
++                }
++                recolorIfNeeded();
 +                choices.clear();
 +                JSONArray list = panel.optJSONArray("ch");
 +                if (list != null) {
 +                    for (int i = 0; i < list.length(); i++) choices.add(list.optString(i, ""));
 +                }
-+                if (!"choice".equals(mode)) pressIndex = -1;
++                // 历史 20 Hz 推一次，内容却常常不变。逐条比一遍（最多 16 条）
++                // 比每帧重建 16 个 StaticLayout 便宜得多。
++                List<String[]> parsed = new ArrayList<>();
++                JSONArray records = panel.optJSONArray("hs");
++                if (records != null) {
++                    for (int i = 0; i < records.length(); i++) {
++                        JSONObject row = records.optJSONObject(i);
++                        if (row == null) continue;
++                        parsed.add(new String[]{row.optString("w", ""), row.optString("t", "")});
++                    }
++                }
++                if (!sameRows(parsed, historyRows)) {
++                    historyRows.clear();
++                    historyRows.addAll(parsed);
++                    historyDirty = true;
++                }
++                if (!"choice".equals(mode)) {
++                    pressIndex = -1;
++                    armed = -1;
++                } else if (armed >= choices.size()) {
++                    armed = -1;
++                }
++                boolean story = "story".equals(mode) || "choice".equals(mode);
++                if (!story) historyOpen = false;
++                if (story) {
++                    frozen = false;
++                    heldSpeaker = speaker;
++                    heldContent = content;
++                    heldSecondary = secondary;
++                    heldPrevious = previous;
++                    heldChapter = chapter;
++                    heldDate = date;
++                    heldReveal = reveal;
++                    heldTotal = total;
++                    heldSelected = selected;
++                } else {
++                    frozen = !heldContent.isEmpty();
++                }
 +                notice = noticeFor(mode);
 +                // 诊断：只在正文换了的时候打一条，避免 20 Hz 刷屏。
 +                if (!content.equals(logged)) {
 +                    logged = content;
 +                    trace("panel m=" + mode + " rv=" + reveal + "/" + total
-+                        + " len=" + content.length() + " dt=[" + date + "] ln=[" + line + "]"
++                        + " len=" + content.length() + " dt=[" + date + "] cd=[" + chapter + "]"
++                        + " pv=[" + previous + "] ja=" + secondary.length()
 +                        + " ch=" + choices.size() + " txt=[" + content + "]");
 +                }
 +            } catch (Exception error) {
@@ -447,6 +659,14 @@ index 0000000..2c3adb4
 +                return;
 +            }
 +            invalidate();
++        }
++
++        private static boolean sameRows(List<String[]> a, List<String[]> b) {
++            if (a.size() != b.size()) return false;
++            for (int i = 0; i < a.size(); i++) {
++                if (!a.get(i)[0].equals(b.get(i)[0]) || !a.get(i)[1].equals(b.get(i)[1])) return false;
++            }
++            return true;
 +        }
 +
 +        private static String noticeFor(String mode) {
@@ -460,75 +680,676 @@ index 0000000..2c3adb4
 +            return Math.min(getWidth(), getHeight()) / 480f;
 +        }
 +
++        /* ------------------------------------------------------------------
++         * 主题：纸色从场景色相里取，明度与对比度锁死。
++         *
++         * 不直接拿画面平均色当底色——黄昏场会把纸染成橙、绿走廊会把纸染成
++         * 绿色卡片，立刻不像纸。这里只取**色相**，饱和度和明度都钉死，
++         * 正文颜色再按对比度反解，换任何场景都不会掉到 4.5:1 以下。
++         * ------------------------------------------------------------------ */
++
++        private static double linear(double channel) {
++            return channel <= 0.03928 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4);
++        }
++
++        private static double relLum(int rgb) {
++            return 0.2126 * linear(((rgb >> 16) & 0xFF) / 255.0)
++                + 0.7152 * linear(((rgb >> 8) & 0xFF) / 255.0)
++                + 0.0722 * linear((rgb & 0xFF) / 255.0);
++        }
++
++        private static int hueChannel(double p, double q, double t) {
++            t = ((t % 1.0) + 1.0) % 1.0;
++            double value = t < 1.0 / 6.0 ? p + (q - p) * 6.0 * t
++                : t < 0.5 ? q
++                : t < 2.0 / 3.0 ? p + (q - p) * (2.0 / 3.0 - t) * 6.0
++                : p;
++            return (int) Math.round(Math.max(0, Math.min(1, value)) * 255);
++        }
++
++        /** HSL → ARGB。色相 0..360，饱和/明度 0..1。 */
++        private static int hsl(double hue, double saturation, double lightness) {
++            hue = ((hue % 360.0) + 360.0) % 360.0 / 360.0;
++            saturation = Math.max(0, Math.min(1, saturation));
++            lightness = Math.max(0, Math.min(1, lightness));
++            double q = lightness < 0.5
++                ? lightness * (1 + saturation)
++                : lightness + saturation - lightness * saturation;
++            double p = 2 * lightness - q;
++            return 0xFF000000
++                | (hueChannel(p, q, hue + 1.0 / 3.0) << 16)
++                | (hueChannel(p, q, hue) << 8)
++                | hueChannel(p, q, hue - 1.0 / 3.0);
++        }
++
++        /**
++         * 在给定色相/饱和度上找一档明度，使它与纸底的对比度刚好达到 {@code target}。
++         *
++         * <p>不按感觉挑颜色——换场景色相时凭感觉定的明度会掉到 3:1，
++         * 而这里是反解出来的，任何色相都守得住。
++         */
++        private static int fitContrast(double hue, double saturation, int background, double target, int direction) {
++            double backgroundLum = relLum(background);
++            int best = direction > 0 ? 0xFFFFFFFF : 0xFF000000;
++            for (int step = 0; step <= 90; step++) {
++                double lightness = direction > 0 ? 0.08 + step * 0.01 : 0.92 - step * 0.01;
++                if (lightness < 0.04 || lightness > 0.96) break;
++                int candidate = hsl(hue, saturation, lightness);
++                double lum = relLum(candidate);
++                double ratio = (Math.max(lum, backgroundLum) + 0.05) / (Math.min(lum, backgroundLum) + 0.05);
++                best = candidate;
++                if (ratio >= target) return candidate;
++            }
++            return best;
++        }
++
++        /** 主题或场景色相变了才重算；也顺带让两个排版缓存失效（Span 颜色写在里面）。 */
++        private void recolorIfNeeded() {
++            if (recolored && theme.equals(recoloredTheme) && sceneHue == recoloredHue) return;
++            snapshotChrome(fromChrome);
++            recolored = true;
++            recoloredTheme = theme;
++            recoloredHue = sceneHue;
++            recolor();
++            trace("recolor theme=" + theme + " hue=" + sceneHue
++                + " sheet=" + String.format("%06X", cSheet & 0xFFFFFF));
++            snapshotChrome(toChrome);
++            boolean same = true;
++            for (int i = 0; i < CHROME_SLOTS; i++) {
++                if (fromChrome[i] != toChrome[i]) {
++                    same = false;
++                    break;
++                }
++            }
++            // 切场景时纸色直接跳会很硬——背景还在淡入，纸先「啪」一下更显眼。
++            // 420ms 过渡只混纸与底栏；正文颜色换得快，插值反而像在闪。
++            recoloring = !same;
++            if (recoloring) {
++                recolorAt = SystemClock.uptimeMillis();
++                postInvalidateOnAnimation();
++            }
++            layoutReveal = -1;
++            secondaryText = "";
++        }
++
++        private static final int CHROME_SLOTS = 8;
++        private final int[] fromChrome = new int[CHROME_SLOTS];
++        private final int[] toChrome = new int[CHROME_SLOTS];
++        private long recolorAt;
++        private boolean recoloring;
++
++        private void snapshotChrome(int[] into) {
++            into[0] = cPaper;
++            into[1] = cPaper2;
++            into[2] = cSheet;
++            into[3] = cSheetEdge;
++            into[4] = cLine;
++            into[5] = cBar;
++            into[6] = cBarEdge;
++            into[7] = cSelected;
++        }
++
++        /** 按进度把八块「纸与底栏」的颜色从起点混到终点。 */
++        private void blendChrome(float progress) {
++            for (int i = 0; i < CHROME_SLOTS; i++) {
++                int a = fromChrome[i];
++                int b = toChrome[i];
++                int r = (int) (((a >> 16) & 0xFF) * (1 - progress) + ((b >> 16) & 0xFF) * progress);
++                int g = (int) (((a >> 8) & 0xFF) * (1 - progress) + ((b >> 8) & 0xFF) * progress);
++                int bl = (int) ((a & 0xFF) * (1 - progress) + (b & 0xFF) * progress);
++                int mixed = 0xFF000000 | (r << 16) | (g << 8) | bl;
++                switch (i) {
++                    case 0: cPaper = mixed; break;
++                    case 1: cPaper2 = mixed; break;
++                    case 2: cSheet = mixed; break;
++                    case 3: cSheetEdge = mixed; break;
++                    case 4: cLine = mixed; break;
++                    case 5: cBar = mixed; break;
++                    case 6: cBarEdge = mixed; break;
++                    default: cSelected = mixed; break;
++                }
++            }
++        }
++
++        private void recolor() {
++            if ("classic".equals(theme)) {
++                // 固定雾蓝：本体那张卡片的原色，色弱或不喜欢动态色时用它。
++                cPaper = 0xFFE5EBF1;
++                cPaper2 = 0xFFC9D5E2;
++                cSheet = 0xFFEEF2F6;
++                cSheetEdge = 0xFFC9D5DD;
++                cInk = 0xFF293F53;
++                cUnread = 0xFFA3B3C4;
++                cMuted = 0xFF566D81;
++                cAccent = 0xFF416A8B;
++                cLine = 0xFFB9C7D4;
++                cBar = 0xFFD8E1EA;
++                cBarEdge = 0xFFAEBBCC;
++                cSelected = 0xFFCBDCE9;
++                return;
++            }
++            // 没有场景色（标题、读盘中）时回到本体蓝，而不是某个随机色。
++            double hue = sceneHue >= 0 ? sceneHue : 214;
++            boolean dark = "night".equals(theme);
++            if (dark) {
++                int sheet = hsl(hue, 0.13, 0.19);
++                cSheet = sheet;
++                cSheetEdge = hsl(hue, 0.13, 0.30);
++                cPaper = hsl(hue, 0.13, 0.145);
++                cPaper2 = hsl(hue, 0.13, 0.105);
++                cInk = fitContrast(hue, 0.05, sheet, 9.0, +1);
++                cMuted = fitContrast(hue, 0.10, sheet, 5.5, +1);
++                cAccent = fitContrast(hue, 0.36, sheet, 5.0, +1);
++                cUnread = fitContrast(hue, 0.08, sheet, 2.6, +1);
++                cLine = hsl(hue, 0.13, 0.32);
++                cBar = hsl(hue, 0.13, 0.14);
++                cBarEdge = hsl(hue, 0.13, 0.28);
++                cSelected = hsl(hue, 0.30, 0.28);
++                return;
++            }
++            // 色相染纸：纸永远是纸，只有那一点点色相跟着上屏走。
++            // 饱和度锁在 0.10 左右：再低肉眼看不出来，再高就不像纸了。
++            int sheet = hsl(hue, 0.10, 0.908);
++            cSheet = sheet;
++            cSheetEdge = hsl(hue, 0.16, 0.76);
++            cPaper = hsl(hue, 0.11, 0.915);
++            cPaper2 = hsl(hue, 0.11, 0.86);
++            // 正文刻意保持近中性：纸染绿了，字再染绿就成了「绿纸绿笔」，
++            // 可读性会往下掉。只让 accent 跟着主题走，因为它是指示色。
++            cInk = fitContrast(hue, 0.06, sheet, 8.0, -1);
++            cMuted = fitContrast(hue, 0.10, sheet, 5.0, -1);
++            cAccent = fitContrast(hue, 0.38, sheet, 4.8, -1);
++            cUnread = fitContrast(hue, 0.08, sheet, 2.4, -1);
++            cLine = hsl(hue, 0.07, 0.73);
++            cBar = hsl(hue, 0.12, 0.86);
++            cBarEdge = hsl(hue, 0.14, 0.70);
++            cSelected = hsl(hue, 0.30, 0.82);
++        }
++
 +        @Override
 +        protected void onDraw(Canvas canvas) {
 +            int width = getWidth();
 +            int height = getHeight();
 +            if (width == 0 || height == 0) return;
 +            float u = unit();
-+            float margin = 22f * u;
 +
-+            if (!"story".equals(mode) && !"choice".equals(mode)) {
-+                // 选项矩形必须一起清掉：留着上一帧的命中区，切到面板后再点
-+                // 会命中已经不在屏幕上的那几行。
-+                rows.clear();
-+                drawNotice(canvas, width, height, u);
++            if (recoloring) {
++                long elapsed = SystemClock.uptimeMillis() - recolorAt;
++                float progress = Math.min(1f, elapsed / 420f);
++                blendChrome(progress);
++                if (progress >= 1f) recoloring = false;
++                else postInvalidateOnAnimation();
++            }
++
++            // 纸面背景：左上浅、右下略深，避免一整块死色。
++            fill.setShader(new LinearGradient(0, 0, width, height, cPaper, cPaper2, Shader.TileMode.CLAMP));
++            canvas.drawRect(0, 0, width, height, fill);
++            fill.setShader(null);
++
++            if (!drew) {
++                // 第一帧真的落到屏幕上了，这时才敢让上屏把文字让出来。
++                drew = true;
++                owner.publishReady(true);
++            }
++
++            if (historyOpen) {
++                // 历史是下屏自己的浮层：上屏继续演，玩家在下面往回翻。
++                // 这条路径不碰 Rust 的 View，也不占上屏的历史面板。
++                options.clear();
++                resetBar(BAR_LABELS, BAR_COMMANDS, BAR_ICONS);
++                drawHistory(canvas, width, height, u);
 +                return;
 +            }
 +
-+            float titleSize = 21f * u;
-+            float bodySize = 27f * u;
-+            float lineHeight = bodySize * 1.52f;
-+
-+            if (!speaker.isEmpty()) {
-+                label.setTextSize(titleSize);
-+                label.setColor(SPEAKER);
-+                float top = margin + titleSize;
-+                canvas.drawRect(new RectF(margin, top - titleSize * 0.92f, margin + 3f * u, top + titleSize * 0.32f), rule);
-+                canvas.drawText(speaker, margin + 11f * u, top, label);
++            if (!"story".equals(mode) && !"choice".equals(mode)) {
++                // 命中区必须一起清掉：留着上一帧的矩形，切到面板后再点
++                // 会命中已经不在屏幕上的那几行。
++                options.clear();
++                resetBar(BACK_LABELS, BACK_COMMANDS, BACK_ICONS);
++                if (!frozen) {
++                    barTop = 0f;
++                    drawNotice(canvas, width, height, u);
++                    return;
++                }
++                // 回放最后一帧阅读状态，再盖一层遮罩：面板开在上屏，下屏不该闪成白纸。
++                speaker = heldSpeaker;
++                content = heldContent;
++                secondary = heldSecondary;
++                previous = heldPrevious;
++                chapter = heldChapter;
++                date = heldDate;
++                reveal = heldReveal;
++                total = heldTotal;
++                selected = heldSelected;
++                choices.clear();
++                drawMeta(canvas, width, u);
++                drawPage(canvas, width, height, u);
++                drawReading(canvas, u);
++                drawBar(canvas, width, height, u);
++                fill.setColor(0x8EE9EDF2);
++                canvas.drawRect(0, 0, width, height, fill);
++                drawFrozenTag(canvas, width, height, u);
++                return;
 +            }
 +
-+            float bodyTop = margin + titleSize * 2.1f;
-+            rows.clear();
-+            float choicesHeight = choices.isEmpty() ? 0f : (choices.size() * rowHeight(u) + 10f * u);
-+            body.set(margin, bodyTop, width - margin, height - margin - choicesHeight - 46f * u);
-+            drawBody(canvas, u, bodySize, lineHeight);
-+
-+            if (!choices.isEmpty()) {
-+                drawChoices(canvas, width, u, height - margin - 46f * u);
-+            }
-+            drawFooter(canvas, width, height, u);
++            resetBar(BAR_LABELS, BAR_COMMANDS, BAR_ICONS);
++            drawMeta(canvas, width, u);
++            drawPage(canvas, width, height, u);
++            drawReading(canvas, u);
++            drawBar(canvas, width, height, u);
 +        }
 +
-+        private void drawBody(Canvas canvas, float u, float size, float lineHeight) {
-+            if (content.isEmpty() || body.height() < lineHeight * 0.6f) return;
-+            int width = (int) body.width();
-+            int shown = offsetForGraphemes(reveal);
-+            // 打字机期间每帧都变，但玩家停下来阅读时 reveal 连续几百帧不变。
-+            // 那时重建 StaticLayout 纯属给低端 SoC 制造 GC 压力。
-+            if (layout == null || shown != layoutReveal || width != layoutWidth
-+                    || size != layoutSize || !content.equals(layoutText)) {
-+                text.setTextSize(size);
-+                SpannableString span = new SpannableString(content);
-+                span.setSpan(new ForegroundColorSpan(INK), 0, shown, SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
-+                span.setSpan(new ForegroundColorSpan(UNREAD), shown, content.length(), SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
-+                layout = StaticLayout.Builder
-+                        .obtain(span, 0, span.length(), text, width)
-+                        .setLineSpacing(0f, lineHeight / size)
-+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
++        private float barTop;
++        /** 顶栏实际高度：没有章节也没有日期时压成 0，别留一条空横线。 */
++        private float metaH;
++
++        /**
++         * 顶栏：左边章节、右边日期，最右一个纸色小圆点用来换配色。
++         *
++         * <p>顶栏**始终**保留高度，因为主题按钮需要一个固定的落点；没有章节
++         * 日期时不画那条分隔线——空横线才是 P0 当时被挑出来的问题。
++         */
++        private void drawMeta(Canvas canvas, int width, float u) {
++            boolean hasMeta = !chapter.isEmpty() || !date.isEmpty();
++            // 没有章节/日期时只留一条够放主题按钮的窄条——空出一整条 115px
++            // 的顶栏，正文看着会像被人从上面削掉一块。
++            metaH = (hasMeta ? META_H : 30f) * u;
++            float baseline = META_H * u * 0.62f;
++            accent.setTextSize(META_FONT * u);
++            accent.setColor(cMuted);
++            accent.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++
++            // 主题按钮：一块纸色小圆点，点一下在 自动 / 雾蓝 / 夜间 之间走一格。
++            float radius = 11f * u;
++            float cx = width - META_PAD * u - radius;
++            float cy = metaH * 0.5f;
++            themeDot.set(cx - radius, cy - radius, cx + radius, cy + radius);
++            fill.setColor(cPaper);
++            canvas.drawCircle(cx, cy, radius, fill);
++            stroke.setColor(cSheetEdge);
++            stroke.setStrokeWidth(Math.max(1f, u / 2f));
++            stroke.setStyle(Paint.Style.STROKE);
++            canvas.drawCircle(cx, cy, radius, stroke);
++            // 圆点里填的就是「当前场景色相」：它既能当图标让人发现这里能点，
++            // 也直接告诉玩家下屏现在取到什么色。
++            float sample = sceneHue >= 0 ? sceneHue : 214;
++            fill.setColor(hsl(sample, "night".equals(theme) ? 0.34 : 0.44,
++                "night".equals(theme) ? 0.66 : 0.56));
++            canvas.drawCircle(cx, cy, radius * 0.44f, fill);
++            // 点过之后给一条短提示：圆点本身没有文字，不说一句没人知道能按。
++            long age = SystemClock.uptimeMillis() - themeToastAt;
++            if (age >= 0 && age < 1500 && !themeToast.isEmpty()) {
++                accent.setTextSize(12f * u);
++                accent.setColor(cMuted);
++                accent.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++                float textWidth = accent.measureText(themeToast);
++                float pad = 11f * u;
++                float height = 27f * u;
++                float left = cx - radius - 10f * u - textWidth - pad * 2f;
++                RectF pill = new RectF(left, cy - height * 0.5f, left + textWidth + pad * 2f,
++                    cy + height * 0.5f);
++                fill.setColor(cPaper);
++                canvas.drawRect(pill, fill);
++                stroke.setColor(cSheetEdge);
++                stroke.setStrokeWidth(Math.max(1f, u / 2f));
++                stroke.setStyle(Paint.Style.STROKE);
++                canvas.drawRect(pill, stroke);
++                canvas.drawText(themeToast, pill.left + pad,
++                    pill.centerY() - (accent.ascent() + accent.descent()) * 0.5f, accent);
++            }
++
++            if (!hasMeta) return;
++            if (!chapter.isEmpty()) {
++                canvas.drawText(chapter, META_PAD * u, baseline, accent);
++            } else {
++                canvas.drawText(date, META_PAD * u, baseline, accent);
++            }
++            if (!chapter.isEmpty() && !date.isEmpty()) {
++                float right = themeDot.left - 14f * u - accent.measureText(date);
++                canvas.drawText(date, right, baseline, accent);
++            }
++            label.setColor(cLine);
++            label.setStrokeWidth(Math.max(1f, u / 2f));
++            canvas.drawLine(META_PAD * u, META_H * u, width - META_PAD * u, META_H * u, label);
++        }
++
++        /** 那张纸。空白靠它变成「版面」。 */
++        private void drawPage(Canvas canvas, int width, int height, float u) {
++            float top = metaH + PAGE_TOP * u;
++            float bottom = height - BAR_H * u - PAGE_BOTTOM * u;
++            page.set(PAGE_SIDE * u, top, width - PAGE_SIDE * u, bottom);
++            fill.setColor(cSheet);
++            canvas.drawRect(page, fill);
++            stroke.setColor(cSheetEdge);
++            stroke.setStrokeWidth(Math.max(1f, u / 2f));
++            stroke.setStyle(Paint.Style.STROKE);
++            canvas.drawRect(page, stroke);
++        }
++
++        private void drawReading(Canvas canvas, float u) {
++            float left = page.left + PAGE_PAD_X * u;
++            float right = page.right - PAGE_PAD_X * u;
++            float top = page.top + PAGE_PAD_TOP * u;
++
++            // 角色名 + 重听。旁白不画名字，也不空出一行。
++            float nameLine = SPEAKER_FONT * u * 1.45f;
++            if (!speaker.isEmpty()) {
++                fill.setColor(cAccent);
++                canvas.drawRect(left, top + nameLine * 0.12f, left + 2.5f * u, top + nameLine * 0.88f, fill);
++                accent.setColor(cAccent);
++                accent.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
++                accent.setTextSize(SPEAKER_FONT * u);
++                float baseline = top + nameLine * 0.5f - (accent.ascent() + accent.descent()) * 0.5f;
++                canvas.drawText(speaker, left + 9f * u, baseline, accent);
++                if ("story".equals(mode)) {
++                    // 重听只在人物对白出现：旁白没有配音，按钮点了也只会静默。
++                    String text = "▷ 重听";
++                    accent.setTextSize(13f * u);
++                    accent.setColor(cAccent);
++                    float w = accent.measureText(text);
++                    replay.set(right - w - 6f * u, top, right, top + nameLine);
++                    canvas.drawText(text, replay.left + 6f * u, baseline, accent);
++                } else {
++                    replay.setEmpty();
++                }
++            } else {
++                replay.setEmpty();
++            }
++            float bodyTop = top + nameLine + 17f * u;
++
++            // 上一句与推进箭头压在纸底，正文从顶上排——位置固定，换行时不跳。
++            float prevHeight = PREV_FONT * u * 2.6f;
++            bodyBox.set(left, bodyTop, right, page.bottom - prevHeight);
++
++            float size = BODY_FONT * u;
++            float lineHeight = size * 1.68f;
++            // 长句优先缩字号（最多缩到 15u）：真机上宁可小一点，
++            // 也不要溢出纸面压住上一句。缩到底还放不下才按框裁掉。
++            while (true) {
++                ensureLayout((int) bodyBox.width(), size, lineHeight);
++                if (layout.getHeight() <= bodyBox.height() || size <= BODY_MIN * u) break;
++                size -= 0.5f * u;
++                lineHeight = size * 1.68f;
++            }
++
++            // 日文副行先排版，滚动区高度要把它算进去。
++            float ssize = SECONDARY_FONT * u;
++            boolean hasSecondary = !secondary.isEmpty();
++            if (hasSecondary && (secondaryLayout == null || secondaryWidth != (int) bodyBox.width()
++                    || secondarySize != ssize || !secondary.equals(secondaryText))) {
++                quiet.setTextSize(ssize);
++                quiet.setColor(cMuted);
++                quiet.setTypeface(Typeface.create("serif", Typeface.NORMAL));
++                secondaryLayout = StaticLayout.Builder
++                        .obtain(secondary, 0, secondary.length(), quiet, Math.max(1, (int) bodyBox.width()))
++                        .setLineSpacing(0f, 1.5f)
 +                        .setIncludePad(false)
 +                        .build();
-+                layoutReveal = shown;
-+                layoutWidth = width;
-+                layoutSize = size;
-+                layoutText = content;
++                secondaryWidth = (int) bodyBox.width();
++                secondarySize = ssize;
++                secondaryText = secondary;
 +            }
++            float after = layout.getHeight();
++            float secondaryTop = hasSecondary ? after + 9f * u : after;
++            float contentHeight = hasSecondary ? secondaryTop + secondaryLayout.getHeight() : after;
++
++            // 缩到 15u 还放不下才允许滚动：CLANNAD 九成是短句，常规剧情里
++            // 这块永远是 0，不会在玩家不知道的情况下把正文藏起来。
++            maxScroll = Math.max(0f, contentHeight - bodyBox.height());
++            if (scroll > maxScroll) scroll = maxScroll;
++            if (scroll < 0) scroll = 0f;
++
 +            canvas.save();
-+            canvas.translate(body.left, body.top);
-+            float needed = layout.getHeight();
-+            canvas.translate(0f, Math.max(0f, body.height() - needed));
++            // 裁剪用屏幕绝对坐标，位移只作用于内容——滚动时纸页边框不能跟着动。
++            canvas.clipRect(bodyBox.left, bodyBox.top, bodyBox.right, bodyBox.bottom);
++            canvas.translate(bodyBox.left, bodyBox.top - scroll);
 +            layout.draw(canvas);
++            if (hasSecondary) {
++                canvas.save();
++                canvas.translate(0, secondaryTop);
++                secondaryLayout.draw(canvas);
++                canvas.restore();
++            }
 +            canvas.restore();
++
++            if (maxScroll > 0) {
++                // 一条细滚动条：告诉玩家底下还有字，不然他只会以为被裁了。
++                float trackTop = bodyBox.top + 6f * u;
++                float trackBottom = bodyBox.bottom - 6f * u;
++                float thumb = Math.max(28f * u,
++                    (trackBottom - trackTop) * (bodyBox.height() / contentHeight));
++                float travel = (trackBottom - trackTop) - thumb;
++                float y = trackTop + (maxScroll > 0 ? travel * (scroll / maxScroll) : 0f);
++                fill.setColor(cLine);
++                canvas.drawRoundRect(new RectF(bodyBox.right - 3f * u, y, bodyBox.right, y + thumb),
++                    1.5f * u, 1.5f * u, fill);
++            }
++
++            if (!choices.isEmpty()) {
++                drawOptions(canvas, u);
++            } else if (!previous.isEmpty()) {
++                // 纸底的细线，视觉上把「正文」和「上一句」分开。
++                label.setColor(cLine);
++                label.setStrokeWidth(Math.max(1f, u / 2f));
++                canvas.drawLine(left, page.bottom - prevHeight, right, page.bottom - prevHeight, label);
++                drawPrevious(canvas, u);
++            }
++        }
++
++        private void drawPrevious(Canvas canvas, float u) {
++            float left = page.left + PAGE_PAD_X * u;
++            float right = page.right - PAGE_PAD_X * u;
++            float baseline = page.bottom - PREV_FONT * u * 0.9f;
++            quiet.setTextSize(PREV_FONT * u);
++            quiet.setColor(cMuted);
++            quiet.setTypeface(Typeface.create("serif", Typeface.NORMAL));
++            float room = right - left - 30f * u;
++            String text = "上一句 · " + previous;
++            CharSequence clipped = TextUtils.ellipsize(text, quiet, room, TextUtils.TruncateAt.END);
++            canvas.drawText(clipped.toString(), left, baseline, quiet);
++
++            // 推进箭头：靠右、贴着纸底，和阅读方向一致。
++            float cx = right - 8f * u;
++            float cy = baseline - PREV_FONT * u * 0.3f;
++            path.reset();
++            path.moveTo(cx - 5f * u, cy - 2f * u);
++            path.lineTo(cx, cy + 3f * u);
++            path.lineTo(cx + 5f * u, cy - 2f * u);
++            label.setColor(cAccent);
++            label.setStyle(Paint.Style.STROKE);
++            label.setStrokeWidth(2f * u);
++            label.setStrokeCap(Paint.Cap.ROUND);
++            label.setStrokeJoin(Paint.Join.ROUND);
++            canvas.drawPath(path, label);
++            label.setStrokeCap(Paint.Cap.BUTT);
++            label.setStrokeJoin(Paint.Join.MITER);
++        }
++
++        /**
++         * 选项卡片。高度至少 52u（1280×960 上是 104px），按得准比排得密重要。
++         */
++        private void drawOptions(Canvas canvas, float u) {
++            float left = page.left + PAGE_PAD_X * u;
++            float right = page.right - PAGE_PAD_X * u;
++            float height = OPTION_H * u;
++            float gap = OPTION_GAP * u;
++            float totalHeight = choices.size() * height + (choices.size() - 1) * gap;
++            float top = Math.max(bodyBox.top + layout.getHeight() + 20f * u,
++                page.bottom - 16f * u - totalHeight);
++            options.clear();
++            for (int i = 0; i < choices.size(); i++) {
++                RectF box = new RectF(left, top + i * (height + gap), right, top + i * (height + gap) + height);
++                options.add(box);
++                boolean active = i == armed || (armed < 0 && i == selected) || i == pressIndex;
++                if (active) {
++                    fill.setColor(cSelected);
++                    canvas.drawRect(box, fill);
++                }
++                stroke.setColor(active ? cAccent : cLine);
++                stroke.setStrokeWidth((active ? 1.5f : 1f) * u);
++                stroke.setStyle(Paint.Style.STROKE);
++                canvas.drawRect(box, stroke);
++                if (active) {
++                    fill.setColor(cAccent);
++                    canvas.drawRect(box.left, box.top + 8f * u, box.left + 2.5f * u, box.bottom - 8f * u, fill);
++                }
++                accent.setColor(cInk);
++                accent.setTypeface(active
++                    ? Typeface.create("sans-serif-medium", Typeface.NORMAL)
++                    : Typeface.create("sans-serif", Typeface.NORMAL));
++                accent.setTextSize(OPTION_FONT * u);
++                float baseline = box.centerY() - (accent.ascent() + accent.descent()) * 0.5f;
++                CharSequence text = TextUtils.ellipsize(choices.get(i), accent,
++                    box.width() - 34f * u, TextUtils.TruncateAt.END);
++                canvas.drawText(text.toString(), box.left + 17f * u, baseline, accent);
++            }
++        }
++
++        /**
++         * 底栏。阅读态五格；上屏开着面板时只剩一个「返回」——
++         * 那时下屏已经冻结，五个入口按下去全是陷阱，不如只留一条退路。
++         */
++        private void drawBar(Canvas canvas, int width, int height, float u) {
++            float top = height - BAR_H * u;
++            barTop = top;
++            fill.setColor(cBar);
++            canvas.drawRect(0, top, width, height, fill);
++            label.setColor(cBarEdge);
++            label.setStrokeWidth(Math.max(1f, u / 2f));
++            canvas.drawLine(0, top, width, top, label);
++
++            float cell = width / (float) barCount;
++            for (int i = 0; i < barCount; i++) {
++                if (i >= bar.length) break;
++                RectF rect = new RectF(i * cell, top, (i + 1) * cell, height);
++                bar[i] = rect;
++                boolean active = ("auto".equals(barCommands[i]) && automatic)
++                    || ("skip".equals(barCommands[i]) && skipping);
++                if (active) {
++                    fill.setColor(cSelected);
++                    canvas.drawRect(rect, fill);
++                }
++                if (i > 0) {
++                    label.setColor(cBarEdge);
++                    canvas.drawLine(rect.left, top + 13f * u, rect.left, height - 13f * u, label);
++                }
++                float color = active ? cAccent : cInk;
++                float cx = rect.centerX();
++                drawIcon(canvas, barIcons[i], cx, top + 26f * u, ICON * u, color);
++
++                accent.setColor((int) color);
++                accent.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++                accent.setTextSize(BAR_FONT * u);
++                float baseline = height - 17f * u;
++                float w = accent.measureText(barLabels[i]);
++                canvas.drawText(barLabels[i], cx - w * 0.5f, baseline, accent);
++            }
++        }
++
++        /** 清空其余格子的命中矩形，避免点到底栏空白还命中上一帧的键。 */
++        private void resetBar(String[] labels, String[] commands, int[] icons) {
++            barLabels = labels;
++            barCommands = commands;
++            barIcons = icons;
++            barCount = labels.length;
++            for (int i = 0; i < bar.length; i++) bar[i] = null;
++        }
++
++        /** 五个图标直接画路径，不引资源：包体里不放位图，也不会被缩放糊掉。 */
++        private void drawIcon(Canvas canvas, int index, float cx, float cy, float size, float color) {
++            float s = size * 0.5f;
++            label.setStyle(Paint.Style.STROKE);
++            label.setColor((int) color);
++            label.setStrokeWidth(Math.max(1.4f, size * 0.085f));
++            label.setStrokeCap(Paint.Cap.ROUND);
++            label.setStrokeJoin(Paint.Join.ROUND);
++            path.reset();
++            switch (index) {
++                case 0: // 历史：一个干净的钟面，指针朝上偏右
++                    path.addOval(new RectF(cx - s * 0.88f, cy - s * 0.88f,
++                        cx + s * 0.88f, cy + s * 0.88f), Path.Direction.CW);
++                    canvas.drawPath(path, label);
++                    path.reset();
++                    path.moveTo(cx, cy - s * 0.5f);
++                    path.lineTo(cx, cy);
++                    path.lineTo(cx + s * 0.42f, cy + s * 0.2f);
++                    canvas.drawPath(path, label);
++                    break;
++                case 1: // 自动：播放
++                    path.moveTo(cx - s * 0.55f, cy - s * 0.8f);
++                    path.lineTo(cx + s * 0.85f, cy);
++                    path.lineTo(cx - s * 0.55f, cy + s * 0.8f);
++                    path.close();
++                    label.setStyle(Paint.Style.FILL);
++                    canvas.drawPath(path, label);
++                    break;
++                case 2: // 快进：双三角
++                    for (int k = 0; k < 2; k++) {
++                        float x = cx - s * 0.9f + k * s * 0.9f;
++                        path.moveTo(x, cy - s * 0.75f);
++                        path.lineTo(x + s * 0.85f, cy);
++                        path.lineTo(x, cy + s * 0.75f);
++                        path.close();
++                    }
++                    label.setStyle(Paint.Style.FILL);
++                    canvas.drawPath(path, label);
++                    break;
++                case 3: // 存读档：软盘
++                    path.addRect(cx - s * 0.85f, cy - s * 0.85f, cx + s * 0.85f, cy + s * 0.85f, Path.Direction.CW);
++                    canvas.drawPath(path, label);
++                    canvas.drawLine(cx - s * 0.35f, cy - s * 0.85f, cx - s * 0.35f, cy - s * 0.2f, label);
++                    canvas.drawLine(cx + s * 0.4f, cy - s * 0.85f, cx + s * 0.4f, cy - s * 0.2f, label);
++                    path.reset();
++                    path.addRect(cx - s * 0.5f, cy + s * 0.2f, cx + s * 0.5f, cy + s * 0.85f, Path.Direction.CW);
++                    canvas.drawPath(path, label);
++                    break;
++                case 4: // 菜单：三横
++                    for (int k = -1; k <= 1; k++) {
++                        canvas.drawLine(cx - s * 0.85f, cy + k * s * 0.55f,
++                            cx + s * 0.85f, cy + k * s * 0.55f, label);
++                    }
++                    break;
++                case 5: // 返回：左向箭头，箭杆收在折线开口里
++                    path.moveTo(cx + s * 0.5f, cy - s * 0.62f);
++                    path.lineTo(cx - s * 0.5f, cy);
++                    path.lineTo(cx + s * 0.5f, cy + s * 0.62f);
++                    canvas.drawPath(path, label);
++                    canvas.drawLine(cx - s * 0.5f, cy, cx + s * 0.5f, cy, label);
++                    break;
++                default:
++                    break;
++            }
++            label.setStrokeCap(Paint.Cap.BUTT);
++            label.setStrokeJoin(Paint.Join.MITER);
++            label.setStyle(Paint.Style.STROKE);
++        }
++
++        /**
++         * 正文排版。打字机期间每帧可见字数都在变，但玩家停下来阅读时 reveal
++         * 连续几百帧不变——那时重建 StaticLayout 纯属给低端 SoC 制造 GC 压力。
++         */
++        private void ensureLayout(int width, float size, float lineHeight) {
++            int shown = offsetForGraphemes(reveal);
++            if (layout != null && shown == layoutReveal && width == layoutWidth
++                    && size == layoutSize && content.equals(layoutText)) {
++                return;
++            }
++            SpannableString span = new SpannableString(content);
++            span.setSpan(new ForegroundColorSpan(cInk), 0, shown, SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
++            span.setSpan(new ForegroundColorSpan(cUnread), shown, content.length(), SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
++            ink.setTextSize(size);
++            ink.setColor(cInk);
++            ink.setTypeface(Typeface.create("serif", Typeface.NORMAL));
++            layout = StaticLayout.Builder
++                    .obtain(span, 0, span.length(), ink, Math.max(1, width))
++                    .setLineSpacing(0f, lineHeight / size)
++                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
++                    .setIncludePad(false)
++                    .build();
++            layoutReveal = shown;
++            layoutWidth = width;
++            layoutSize = size;
++            layoutText = content;
 +        }
 +
 +        /**
@@ -537,7 +1358,7 @@ index 0000000..2c3adb4
 +         * Rust 的 {@code reveal} 是 grapheme 数（`text.graphemes(true).take(n)`）。
 +         * 直接当 code point 用会在含组合字符的日文上超前露字——半角假名的浊点、
 +         * 变体选择符都会让 1 grapheme 占 2 个 code point。切在组合字符中间时
-+         * SpannableString 还会渲染出孤立的重音符。
++         * SpannableString 还会把「か゛」画成一个孤立的重音符号。
 +         */
 +        private int offsetForGraphemes(int count) {
 +            if (count <= 0 || content.isEmpty()) return 0;
@@ -552,136 +1373,306 @@ index 0000000..2c3adb4
 +            return offset;
 +        }
 +
-+        private float rowHeight(float u) {
-+            return Math.max(38f * u, text.getTextSize() * 1.9f);
++        /** 冻结态的小标签：告诉玩家「上屏在开面板，这边先停着」。 */
++        private void drawFrozenTag(Canvas canvas, int width, int height, float u) {
++            String text = "上屏打开了面板";
++            accent.setTextSize(16f * u);
++            accent.setColor(cMuted);
++            accent.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++            float w = accent.measureText(text);
++            float padX = 16f * u;
++            float h = 30f * u;
++            RectF pill = new RectF(width * 0.5f - w * 0.5f - padX, height * 0.5f - h * 0.5f,
++                width * 0.5f + w * 0.5f + padX, height * 0.5f + h * 0.5f);
++            fill.setColor(0xF2EEF2F6);
++            canvas.drawRect(pill, fill);
++            stroke.setColor(cSheetEdge);
++            stroke.setStrokeWidth(Math.max(1f, u / 2f));
++            stroke.setStyle(Paint.Style.STROKE);
++            canvas.drawRect(pill, stroke);
++            canvas.drawText(text, width * 0.5f - w * 0.5f,
++                pill.centerY() - (accent.ascent() + accent.descent()) * 0.5f, accent);
 +        }
 +
-+        private void drawChoices(Canvas canvas, int width, float u, float bottom) {
-+            float height = rowHeight(u);
-+            float gap = 10f * u;
-+            float top = bottom - choices.size() * (height + gap) + gap;
-+            float left = 18f * u;
-+            float right = width - 18f * u;
-+            for (int i = 0; i < choices.size(); i++) {
-+                float y = top + i * (height + gap);
-+                RectF box = new RectF(left, y, right, y + height);
-+                rows.add(box);
-+                boolean active = i == selected || i == pressIndex;
-+                fill.setColor(active ? 0xFF22405F : CARD);
-+                canvas.drawRoundRect(box, 7f * u, 7f * u, fill);
-+                // 非激活卡片也要有边界，否则两个选项看起来就是两行普通文字。
-+                stroke.setColor(active ? ACCENT : EDGE);
-+                stroke.setStrokeWidth((active ? 1.6f : 1f) * u);
-+                canvas.drawRoundRect(box, 7f * u, 7f * u, stroke);
-+                if (active) {
-+                    canvas.drawRect(new RectF(box.left, box.top + 6f * u, box.left + 3f * u, box.bottom - 6f * u), rule);
++        /**
++         * 历史浮层。读 Rust 推来的 16 条，最新在最前；{@code historyScroll} 是像素偏移。
++         *
++         * <p>不复用上屏的 {@code View::History}：那页会盖住演出，而双屏的意义正是
++         * 「上面继续演，下面往回翻」。代价是这里只能看、不能跳。
++         */
++        private void drawHistory(Canvas canvas, int width, int height, float u) {
++            float left = PAGE_SIDE * u + PAGE_PAD_X * u * 0.5f;
++            float right = width - PAGE_SIDE * u - PAGE_PAD_X * u * 0.5f;
++
++            accent.setTextSize(16f * u);
++            accent.setColor(cAccent);
++            accent.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
++            canvas.drawText("对话记录", left, META_H * u * 0.62f, accent);
++
++            String back = "返回阅读";
++            accent.setTextSize(13f * u);
++            accent.setColor(cMuted);
++            accent.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++            float backWidth = accent.measureText(back) + 24f * u;
++            float backHeight = 32f * u;
++            float backX = right - backWidth;
++            float backY = META_H * u * 0.5f - backHeight * 0.5f;
++            historyBack.set(backX, backY, backX + backWidth, backY + backHeight);
++            stroke.setColor(cLine);
++            stroke.setStrokeWidth(Math.max(1f, u / 2f));
++            stroke.setStyle(Paint.Style.STROKE);
++            canvas.drawRoundRect(historyBack, backHeight * 0.5f, backHeight * 0.5f, stroke);
++            canvas.drawText(back, backX + 12f * u,
++                historyBack.centerY() - (accent.ascent() + accent.descent()) * 0.5f, accent);
++
++            label.setColor(cLine);
++            label.setStrokeWidth(Math.max(1f, u / 2f));
++            canvas.drawLine(left, META_H * u, right, META_H * u, label);
++
++            float listTop = META_H * u + 14f * u;
++            float listBottom = height - PAGE_BOTTOM * u;
++            buildHistoryLayouts((int) (right - left), u);
++
++            float total = 0f;
++            for (float itemHeight : historyHeights) total += itemHeight;
++            historyMaxScroll = Math.max(0f, total - (listBottom - listTop));
++            if (historyScroll > historyMaxScroll) historyScroll = historyMaxScroll;
++            if (historyScroll < 0) historyScroll = 0f;
++
++            if (historyLayouts.isEmpty()) {
++                accent.setTextSize(18f * u);
++                accent.setColor(cMuted);
++                accent.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++                canvas.drawText("还没有可以回看的对话", left, listTop + 44f * u, accent);
++                return;
++            }
++
++            canvas.save();
++            canvas.clipRect(left, listTop, right, listBottom);
++            float y = listTop - historyScroll;
++            for (int i = 0; i < historyLayouts.size(); i++) {
++                if (y > listBottom) break;
++                String who = historyRows.get(i)[0];
++                if (!who.isEmpty()) {
++                    accent.setTextSize(14f * u);
++                    accent.setColor(cAccent);
++                    accent.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
++                    canvas.drawText(who, left, y + 15f * u, accent);
 +                }
-+                label.setTextSize(19f * u);
-+                label.setColor(active ? INK : DIM);
-+                float baseline = box.centerY() - (label.descent() + label.ascent()) * 0.5f;
-+                String value = ellipsize(choices.get(i), label, box.width() - 26f * u);
-+                canvas.drawText(value, box.left + 14f * u, baseline, label);
++                canvas.save();
++                canvas.translate(left, y + (who.isEmpty() ? 0f : 21f * u));
++                historyLayouts.get(i).draw(canvas);
++                canvas.restore();
++                y += historyHeights.get(i);
 +            }
++            canvas.restore();
 +        }
 +
-+        private void drawFooter(Canvas canvas, int width, int height, float u) {
-+            float y = height - 26f * u;
-+            label.setTextSize(14f * u);
-+            label.setColor(DIM);
-+            String status = "";
-+            if (skipping) status = "快进";
-+            else if (automatic) status = "自动";
-+            if (!date.isEmpty()) {
-+                status = status.isEmpty() ? date : status + "  ·  " + date;
++        /**
++         * 历史条目排版缓存。16 条每帧重建 StaticLayout，在低端 SoC 上
++         * 光 GC 就能把 20 Hz 的推送拖成 10 Hz，所以按宽度/字号/条数缓存。
++         */
++        private void buildHistoryLayouts(int width, float u) {
++            float size = 19f * u;
++            if (!historyDirty && width == historyWidth && size == historySize
++                && historyLayouts.size() == historyRows.size()) {
++                return;
 +            }
-+            if (!status.isEmpty()) canvas.drawText(status, 22f * u, y, label);
-+
-+            if (total > 0) {
-+                float barLeft = width * 0.42f;
-+                float barRight = width - 22f * u;
-+                float done = Math.min(1f, reveal / (float) total);
-+                fill.setColor(0xFF223349);
-+                canvas.drawRect(new RectF(barLeft, y - 8f * u, barRight, y - 6f * u), fill);
-+                fill.setColor(ACCENT);
-+                canvas.drawRect(new RectF(barLeft, y - 8f * u, barLeft + (barRight - barLeft) * done, y - 6f * u), fill);
++            historyLayouts.clear();
++            historyHeights.clear();
++            quiet.setTextSize(size);
++            quiet.setColor(cInk);
++            quiet.setTypeface(Typeface.create("serif", Typeface.NORMAL));
++            for (String[] row : historyRows) {
++                String text = row[1];
++                StaticLayout layout = StaticLayout.Builder
++                    .obtain(text, 0, text.length(), quiet, Math.max(1, width))
++                    .setLineSpacing(0f, 1.55f)
++                    .setIncludePad(false)
++                    .setMaxLines(2)
++                    .setEllipsize(TextUtils.TruncateAt.END)
++                    .build();
++                historyLayouts.add(layout);
++                float height = layout.getHeight() + (row[0].isEmpty() ? 0f : 21f * u) + 16f * u;
++                historyHeights.add(height);
 +            }
++            historyWidth = width;
++            historySize = size;
++            historyDirty = false;
 +        }
 +
 +        private void drawNotice(Canvas canvas, int width, int height, float u) {
-+            label.setTextSize(22f * u);
-+            label.setColor(DIM);
-+            float half = label.measureText(notice) * 0.5f;
-+            canvas.drawText(notice, width * 0.5f - half, height * 0.5f, label);
-+        }
-+
-+        private static String ellipsize(String value, Paint paint, float width) {
-+            if (paint.measureText(value) <= width) return value;
-+            int length = value.length();
-+            while (length > 1 && paint.measureText(value, 0, length) > width - paint.measureText("…") * 2f) {
-+                length--;
-+            }
-+            return value.substring(0, length) + "…";
++            accent.setTextSize(24f * u);
++            accent.setColor(cAccent);
++            accent.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++            float w = accent.measureText(notice);
++            canvas.drawText(notice, width * 0.5f - w * 0.5f, height * 0.5f, accent);
 +        }
 +
 +        @Override
 +        public boolean onTouchEvent(MotionEvent event) {
 +            int action = event.getActionMasked();
 +            if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_DOWN
-+                    && action != MotionEvent.ACTION_CANCEL) {
++                    && action != MotionEvent.ACTION_CANCEL && action != MotionEvent.ACTION_MOVE) {
 +                return true;
 +            }
 +            float x = event.getX();
 +            float y = event.getY();
-+            if (!"story".equals(mode) && !"choice".equals(mode)) return true;
-+
-+            if (action == MotionEvent.ACTION_CANCEL) {
-+                if (pressIndex >= 0) {
-+                    pressIndex = -1;
++            if (historyOpen) {
++                if (action == MotionEvent.ACTION_DOWN) {
++                    touchDownY = y;
++                    touchLastY = y;
++                    dragging = false;
++                    return true;
++                }
++                if (action == MotionEvent.ACTION_MOVE) {
++                    if (Math.abs(y - touchDownY) > 7f * unit()) dragging = true;
++                    if (dragging) {
++                        historyScroll -= (y - touchLastY);
++                        if (historyScroll < 0) historyScroll = 0f;
++                        if (historyScroll > historyMaxScroll) historyScroll = historyMaxScroll;
++                        invalidate();
++                    }
++                    touchLastY = y;
++                    return true;
++                }
++                if (action == MotionEvent.ACTION_CANCEL) {
++                    dragging = false;
++                    return true;
++                }
++                if (dragging) {
++                    dragging = false;
++                    return true;
++                }
++                if (historyBack.contains(x, y)) {
++                    historyOpen = false;
 +                    invalidate();
 +                }
 +                return true;
 +            }
++            // 面板态（frozen）也要能点「返回」和右上角主题按钮，所以只挡
++            // 「既不在阅读、又没有可回放内容」的情况。
++            if (!"story".equals(mode) && !"choice".equals(mode) && !frozen) return true;
 +
-+            // 找出按下/抬起时落在哪一行。行高 38u 在副屏上偏窄，手指压到相邻行
-+            // 很常见，按下时先高亮、抬起时再确认，滑走可以反悔。
-+            int hit = -1;
-+            for (int i = 0; i < rows.size(); i++) {
-+                if (rows.get(i).contains(x, y)) {
-+                    hit = i;
-+                    break;
++            if (action == MotionEvent.ACTION_MOVE) {
++                // 只有真的能滚才把位移当滚动：短句的纸上拖手指，
++                // 不该有任何反应，更不该把这次点击吃掉。
++                if (!dragging && maxScroll > 0 && Math.abs(y - touchDownY) > 7f * unit()) {
++                    dragging = true;
 +                }
++                if (dragging) {
++                    scroll -= (y - touchLastY);
++                    if (scroll < 0) scroll = 0f;
++                    if (scroll > maxScroll) scroll = maxScroll;
++                    invalidate();
++                }
++                touchLastY = y;
++                return true;
++            }
++
++            if (action == MotionEvent.ACTION_CANCEL) {
++                pressIndex = -1;
++                pressBar = -1;
++                pressReplay = false;
++                pressTheme = false;
++                invalidate();
++                return true;
 +            }
 +
 +            if (action == MotionEvent.ACTION_DOWN) {
-+                pressIndex = hit;
++                touchDownY = y;
++                touchLastY = y;
++                dragging = false;
++                pressBar = barAt(x, y);
++                pressReplay = !replay.isEmpty() && replay.contains(x, y);
++                pressTheme = themeDot.contains(x, y);
++                pressIndex = -1;
++                for (int i = 0; i < options.size(); i++) {
++                    if (options.get(i).contains(x, y)) {
++                        pressIndex = i;
++                        break;
++                    }
++                }
 +                invalidate();
 +                return true;
 +            }
 +
-+            int pressed = pressIndex;
++            // 抬起：按下与抬起必须落在同一块，滑走就作废，避免误触。
++            int barPressed = pressBar;
++            int index = pressIndex;
++            boolean replayPressed = pressReplay;
++            boolean themePressed = pressTheme;
++            pressBar = -1;
 +            pressIndex = -1;
-+            if (hit >= 0 && hit == pressed) {
-+                invalidate();
-+                activity.subscreenTap("choice:" + hit);
-+                return true;
-+            }
-+            if (hit >= 0) {
-+                // 按下与抬起在不同行：这次算滑动，不选项。
-+                invalidate();
-+                return true;
-+            }
-+            if (body.contains(x, y)) {
-+                // 点在正文上：推进。是否真的推进由 Rust 判定（选项界面会忽略）。
-+                invalidate();
-+                activity.subscreenTap("advance");
-+                return true;
-+            }
-+            // 底部两侧预留：左侧历史、右侧菜单。
++            pressReplay = false;
++            pressTheme = false;
 +            invalidate();
-+            if (y > getHeight() - 60f * unit()) {
-+                activity.subscreenTap(x < getWidth() * 0.5f ? "history" : "menu");
++
++            if (dragging) {
++                // 这次抬手属于滚动，不是点击。
++                dragging = false;
++                return true;
++            }
++            if (themePressed && themeDot.contains(x, y)) {
++                String next = nextTheme();
++                themeToast = "配色 · " + themeName(next);
++                themeToastAt = SystemClock.uptimeMillis();
++                activity.subscreenTap("theme:" + next);
++                postInvalidateDelayed(1600);
++                return true;
++            }
++            if (barPressed >= 0 && barPressed == barAt(x, y) && barPressed < barCommands.length) {
++                if ("history".equals(barCommands[barPressed])) {
++                    // 历史留在下屏：上屏继续演，玩家在下面翻。上屏那页仍可由手柄「上」键打开。
++                    historyOpen = true;
++                    historyScroll = 0f;
++                    invalidate();
++                    return true;
++                }
++                activity.subscreenTap(barCommands[barPressed]);
++                return true;
++            }
++            if (replayPressed && !replay.isEmpty() && replay.contains(x, y)) {
++                activity.subscreenTap("replay");
++                return true;
++            }
++            if (index >= 0) {
++                // 先点选中、再点确认：掌机上一次误触就换分支的代价太大了。
++                if (index == armed) {
++                    armed = -1;
++                    activity.subscreenTap("choice:" + index);
++                } else {
++                    armed = index;
++                }
++                invalidate();
++                return true;
++            }
++            if (!frozen && bodyBox.contains(x, y)) {
++                // 选项界面里点正文不推进——那会把玩家的选择吞掉。
++                if (choices.isEmpty()) activity.subscreenTap("advance");
++                return true;
 +            }
 +            return true;
++        }
++
++        private int barAt(float x, float y) {
++            for (int i = 0; i < barCount && i < bar.length; i++) {
++                if (bar[i] != null && bar[i].contains(x, y)) return i;
++            }
++            return -1;
++        }
++
++        private static String themeName(String key) {
++            if ("classic".equals(key)) return "固定雾蓝";
++            if ("night".equals(key)) return "夜间";
++            return "色相染纸";
++        }
++
++        /** 主题循环：自动 → 雾蓝 → 夜间 → 自动。 */
++        private String nextTheme() {
++            if ("auto".equals(theme)) return "classic";
++            if ("classic".equals(theme)) return "night";
++            return "auto";
 +        }
 +    }
 +}
@@ -914,10 +1905,10 @@ index e957e4b..c3b7aa1 100644
          }
 diff --git a/src/dualscreen.rs b/src/dualscreen.rs
 new file mode 100644
-index 0000000..7bb8a46
+index 0000000..a26fb49
 --- /dev/null
 +++ b/src/dualscreen.rs
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,269 @@
 +//! 副屏面板协议。
 +//!
 +//! 双屏版的边界很窄：上屏（display 1）仍然由 Rust 的 wgpu 渲染器独占，
@@ -979,14 +1970,47 @@ index 0000000..7bb8a46
 +    /// 不传背景资源号：`BG018` 对玩家没有意义，副屏不该显示它。
 +    #[serde(rename = "dt")]
 +    pub date: String,
++    /// 章节标签：`date` 里 `·` 右边那一段（`4月24日 · 第十一章` → `第十一章`）。
++    /// 上游没有独立章节字段，拆不出来就留空，副屏不许自己编一个「学园篇」。
++    #[serde(rename = "cd", skip_serializing_if = "String::is_empty")]
++    pub chapter: String,
++    /// 上一句，格式 `说话人｜正文`。空表示这是本场第一句。
++    #[serde(rename = "pv", skip_serializing_if = "String::is_empty")]
++    pub previous: String,
++    /// 副语言原句（日文）。中文模式下给双语用；上游没有日文源时留空。
++    #[serde(rename = "ja", skip_serializing_if = "String::is_empty")]
++    pub japanese: String,
 +    /// 当前剧情节点 id。副屏靠它判断「换行了」，用来重播入场动画。
 +    /// 不能拿正文比对：CLANNAD 里连续两句「……」太常见了。
 +    #[serde(rename = "ln")]
 +    pub line: String,
++    /// 纸面取色方式（`auto` / `classic` / `night`）。原样透传，下屏自己解释。
++    #[serde(rename = "th", skip_serializing_if = "String::is_empty")]
++    pub theme: String,
++    /// 当前场景主色相（0..360）。算不出来就不传，下屏沿用上一帧的颜色。
++    #[serde(rename = "hu", skip_serializing_if = "Option::is_none")]
++    pub hue: Option<f32>,
++    /// 当前场景平均亮度（0..1）。「全跟随」与夜景判定用。
++    #[serde(rename = "bl", skip_serializing_if = "Option::is_none")]
++    pub luminance: Option<f32>,
++    /// 历史对白，**最新的在最前**。只放能一屏扫过去的量（16 条），
++    /// 下屏自己滚动；再多就只是把跨 JNI 的字符串翻倍。
++    #[serde(rename = "hs", skip_serializing_if = "Vec::is_empty")]
++    pub history: Vec<HistoryLine>,
 +    #[serde(rename = "sk")]
 +    pub skipping: bool,
 +    #[serde(rename = "au")]
 +    pub automatic: bool,
++}
++
++/// 一条历史对白。键名压到一个字母——40 条乘两个键，也够跨 20 Hz 的 JNI 了。
++#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize)]
++pub struct HistoryLine {
++    /// 说话人；旁白为空。
++    #[serde(rename = "w")]
++    pub who: String,
++    #[serde(rename = "t")]
++    pub text: String,
 +}
 +
 +impl Panel {
@@ -996,12 +2020,14 @@ index 0000000..7bb8a46
 +    }
 +}
 +
-+/// 副屏可以主动拉起的两个面板。上游的 `Action` 有几十个分支，
-+/// 副屏没有能力也没有必要全部覆盖，只留阅读时最常用的两个。
++/// 副屏可以主动拉起的面板。上游的 `Action` 有几十个分支，
++/// 副屏只覆盖阅读时最常用的几个；其余仍走手柄。
 +#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 +pub enum Target {
 +    History,
 +    Pause,
++    Save,
++    Load,
 +}
 +
 +/// 副屏回传给游戏的指令。
@@ -1021,6 +2047,12 @@ index 0000000..7bb8a46
 +    Choose(usize),
 +    ToggleAuto,
 +    ToggleSkip,
++    /// 重听当前这句（重播语音，不推进剧情）。
++    Replay,
++    /// 关掉上屏打开的面板，回到剧情。下屏在面板态只需要这一个键。
++    Back,
++    /// 换纸面主题。设置里那个开关就是这个指令的持久化结果。
++    Theme(crate::settings::SubscreenTheme),
 +    Open(Target),
 +}
 +
@@ -1028,9 +2060,18 @@ index 0000000..7bb8a46
 +    /// 解析副屏发来的指令。索引合法性留给主线程判定——
 +    /// JNI 回调线程拿不到 `Ui`，在这里猜选项数量只会猜错。
 +    pub fn parse(raw: &str) -> Option<Self> {
++        use crate::settings::SubscreenTheme;
 +        let raw = raw.trim();
 +        if let Some(index) = raw.strip_prefix("choice:") {
 +            return index.parse().ok().map(Cmd::Choose);
++        }
++        if let Some(name) = raw.strip_prefix("theme:") {
++            return match name {
++                "auto" => Some(Cmd::Theme(SubscreenTheme::Auto)),
++                "classic" => Some(Cmd::Theme(SubscreenTheme::Classic)),
++                "night" => Some(Cmd::Theme(SubscreenTheme::Night)),
++                _ => None,
++            };
 +        }
 +        match raw {
 +            "advance" => Some(Cmd::Advance),
@@ -1041,8 +2082,12 @@ index 0000000..7bb8a46
 +            "right" => Some(Cmd::Right),
 +            "auto" => Some(Cmd::ToggleAuto),
 +            "skip" => Some(Cmd::ToggleSkip),
++            "replay" => Some(Cmd::Replay),
++            "back" => Some(Cmd::Back),
 +            "history" => Some(Cmd::Open(Target::History)),
 +            "menu" => Some(Cmd::Open(Target::Pause)),
++            "save" => Some(Cmd::Open(Target::Save)),
++            "load" => Some(Cmd::Open(Target::Load)),
 +            _ => None,
 +        }
 +    }
@@ -1060,15 +2105,42 @@ index 0000000..7bb8a46
 +    }
 +}
 +
++/// 副屏是否真的挂了窗口、且已经画过至少一帧。
++///
++/// 这个信号只能由 Java 侧给：`Presentation.show()` 不抛异常不代表副屏可见
++/// （个别机型会静默失败），所以必须等 `PanelView` 真画出一帧再置位。
++/// 上屏「让位」拿它当门禁——只看「有没有副屏」就把对白框关掉，
++/// 副屏一旦失败玩家就一个字都看不到了。
++pub fn ready() -> bool {
++    #[cfg(target_os = "android")]
++    {
++        return android::READY.load(std::sync::atomic::Ordering::Acquire);
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        false
++    }
++}
++
 +#[cfg(target_os = "android")]
 +pub(crate) mod android {
 +    use super::{Cmd, Panel};
 +    use anyhow::{Context, Result};
 +    use jni::objects::JValue;
 +    use std::sync::Mutex;
++    use std::sync::atomic::{AtomicBool, Ordering};
 +
 +    /// 副屏指令队列。JNI 回调线程写，事件循环线程读。
 +    static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
++
++    /// 见 [`super::ready`]。
++    pub(crate) static READY: AtomicBool = AtomicBool::new(false);
++
++    pub(crate) fn set_ready(value: bool) {
++        if READY.swap(value, Ordering::AcqRel) != value {
++            crate::runtime::wake_android();
++        }
++    }
 +
 +    /// 把面板推给 Java 侧。调用方不关心失败——副屏是可选输出，
 +    /// 一次失败不能让主线崩溃，只会让下屏停在上一帧。
@@ -1130,8 +2202,1823 @@ index 62c16dd..80e7c4c 100644
  include!("game_modules.rs");
  pub mod profile;
  pub mod captions;
+diff --git a/src/render.rs b/src/render.rs
+index 188117c..638ac07 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -2,7 +2,7 @@ mod frost;
+ pub(crate) mod layout;
+ pub(crate) mod hd_art;
+ pub(crate) mod original_art;
+-mod textures;
++pub(crate) mod textures;
+ use crate::fonts::{self, FontPreferences, FontTarget, TextMode};
+ use anyhow::{Context, Result};
+ use bytemuck::{Pod, Zeroable};
+diff --git a/src/render/hd_art.rs b/src/render/hd_art.rs
+index 315ab7a..fa99b73 100644
+--- a/src/render/hd_art.rs
++++ b/src/render/hd_art.rs
+@@ -170,7 +170,8 @@ impl Pack {
+         self.entries[index].scale.unwrap_or(PACK_SCALE)
+     }
+ 
+-    #[cfg(debug_assertions)]
++    /// 图集里这张图的相对路径。副屏的色相指纹要靠它反查资源名，
++    /// 所以不能只在 debug 里可用——生产包里同样需要。
+     pub(super) fn path(&self, index: usize) -> &std::path::Path {
+         &self.entries[index].path
+     }
+diff --git a/src/render/original_art.rs b/src/render/original_art.rs
+index 7453f1b..8eaab0c 100644
+--- a/src/render/original_art.rs
++++ b/src/render/original_art.rs
+@@ -1,251 +1,265 @@
+-//! Player-owned artwork, indexed once and decoded only when a shot uses it.
+-mod g00;
+-
+-use anyhow::{Context, Result, bail, ensure};
+-use image::RgbaImage;
+-use std::{
+-    borrow::Cow,
+-    collections::HashMap,
+-    fs::File as ResourceFile,
+-    io::Read,
+-    path::{Path, PathBuf},
+-    sync::{OnceLock, atomic::AtomicBool},
+-};
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+-pub(crate) struct Key {
+-    file: usize,
+-    cut: usize,
+-    face: Option<usize>,
+-}
+-
+-struct File {
+-    path: PathBuf,
+-    size: OnceLock<[u32; 2]>,
+-}
+-
+-pub(crate) struct Pack {
+-    pub failure: std::sync::Mutex<Option<String>>,
+-    by_name: HashMap<String, usize>,
+-    files: Vec<File>,
+-}
+-
+-impl Pack {
+-    pub fn open(root: &Path, cancel: &AtomicBool) -> Result<Self> {
+-        let mut files = Vec::new();
+-        let mut by_name = HashMap::new();
+-        let index = |name: &Path, path: PathBuf| -> std::io::Result<()> {
+-            if name
+-                .extension()
+-                .is_some_and(|s| s.eq_ignore_ascii_case("g00"))
+-            {
+-                let id = name
+-                    .file_stem()
+-                    .unwrap()
+-                    .to_string_lossy()
+-                    .to_ascii_uppercase();
+-                if by_name.insert(id.clone(), files.len()).is_some() {
+-                    return Err(std::io::Error::other(format!(
+-                        "检测到多份 {id}，请选择单份原版游戏目录"
+-                    )));
+-                }
+-                files.push(File {
+-                    path,
+-                    size: OnceLock::new(),
+-                });
+-            }
+-            Ok(())
+-        };
+-        #[cfg(target_os = "android")]
+-        crate::audio::documents::walk(root, cancel, true, index)?;
+-        #[cfg(not(target_os = "android"))]
+-        {
+-            let mut index = index;
+-            let mut dirs = vec![root.to_owned()];
+-            let mut visited = 0;
+-            while let Some(dir) = dirs.pop() {
+-                ensure!(
+-                    !cancel.load(std::sync::atomic::Ordering::Relaxed),
+-                    "检查已取消"
+-                );
+-                visited += 1;
+-                ensure!(visited <= 8192, "请选择《CLANNAD》的安装目录");
+-                for entry in std::fs::read_dir(dir)? {
+-                    let entry = entry?;
+-                    let kind = entry.file_type()?;
+-                    if kind.is_dir() {
+-                        dirs.push(entry.path());
+-                    } else if kind.is_file() {
+-                        index(Path::new(&entry.file_name()), entry.path())?;
+-                    }
+-                }
+-            }
+-        }
+-        ensure!(
+-            by_name.contains_key("BG011") && by_name.contains_key("FGNG01A"),
+-            "所选目录缺少原版美术，请选择完整的原版游戏目录"
+-        );
+-        let pack = Self {
+-            files,
+-            by_name,
+-            failure: Default::default(),
+-        };
+-        for id in ["BG011", "FGNG01A"] {
+-            let file = &pack.files[pack.by_name[id]];
+-            let mut header = [0; 5];
+-            open_file(&file.path)?.read_exact(&mut header)?;
+-            let size = g00::size(&header)?.map(|n| n as u32);
+-            let _ = file.size.set(size);
+-        }
+-        Ok(pack)
+-    }
+-
+-    pub fn key(&self, id: &str) -> Option<Key> {
+-        let name = if id.bytes().any(|b| b.is_ascii_lowercase()) {
+-            Cow::Owned(id.to_ascii_uppercase())
+-        } else {
+-            Cow::Borrowed(id)
+-        };
+-        let id = name.as_ref();
+-        if let Some(&file) = self.by_name.get(id) {
+-            return Some(Key {
+-                file,
+-                cut: 0,
+-                face: None,
+-            });
+-        }
+-        let mut cut = 0;
+-        let mut face = None;
+-        let name = if let Some(n) = id.strip_prefix("CGSH23F") {
+-            face = Some(n.parse().ok()?);
+-            "CGSH23"
+-        } else if let Some(base) = id.strip_suffix("_WINDOW_RIGHT") {
+-            base
+-        } else if id.starts_with("SR_")
+-            && let Some((base, n)) = id.rsplit_once('_')
+-            && let Ok(part) = n.parse()
+-        {
+-            cut = part;
+-            base
+-        } else {
+-            id
+-        };
+-        Some(Key {
+-            file: *self.by_name.get(name)?,
+-            cut,
+-            face,
+-        })
+-    }
+-
+-    pub fn picture(&self, id: &str) -> Option<(Key, [f32; 2])> {
+-        let result = self
+-            .key(id)
+-            .and_then(|key| self.size(key).map(|size| (key, size)));
+-        if result.is_none() {
+-            self.failure
+-                .lock()
+-                .unwrap()
+-                .get_or_insert_with(|| format!("缺少或无法读取 {id}.g00"));
+-        }
+-        result
+-    }
+-
+-    pub fn pattern(&self, id: &str, cut: usize) -> Option<Key> {
+-        Some(Key {
+-            cut,
+-            ..self.key(id)?
+-        })
+-    }
+-
+-    pub fn size(&self, key: Key) -> Option<[f32; 2]> {
+-        let file = self.files.get(key.file)?;
+-        // A new frame is presented only after its decoder has published the real dimensions.
+-        Some(
+-            file.size
+-                .get()
+-                .copied()
+-                .unwrap_or([1280, 960])
+-                .map(|v| v as f32),
+-        )
+-    }
+-
+-    fn layer(&self, file: usize, cut: usize) -> Result<RgbaImage> {
+-        let path = &self.files.get(file).context("原版图片索引已失效")?.path;
+-        let mut bytes = Vec::new();
+-        let mut stream = open_file(path)?.take((128 << 20) + 1);
+-        stream.read_to_end(&mut bytes)?;
+-        ensure!(bytes.len() <= 128 << 20, "原版图片过大");
+-        g00::decode(&bytes, cut).with_context(|| format!("无法读取原画 {}", path.display()))
+-    }
+-
+-    pub fn decode(&self, key: Key) -> Result<RgbaImage> {
+-        let mut image = self.layer(key.file, key.cut)?;
+-        if let Some(cut) = key.face {
+-            let Some(&file) = self.by_name.get("SSHREN10") else {
+-                bail!("缺少春原表情图 SSHREN10")
+-            };
+-            let face = self.layer(file, cut)?;
+-            // seen9077 creates the facial overlay at this position on CGSH23's original canvas.
+-            image::imageops::overlay(&mut image, &face, 488, 222);
+-        }
+-        let _ = self.files[key.file]
+-            .size
+-            .set([image.width(), image.height()]);
+-        Ok(image)
+-    }
+-}
+-
+-fn open_file(path: &Path) -> std::io::Result<ResourceFile> {
+-    #[cfg(target_os = "android")]
+-    {
+-        crate::audio::documents::open(path)
+-    }
+-    #[cfg(not(target_os = "android"))]
+-    {
+-        ResourceFile::open(path)
+-    }
+-}
+-
+-/// Fit the entire source into a viewport; use the same scale on both axes.
+-pub(crate) fn fit([x, y, w, h]: super::Rect, [iw, ih]: [f32; 2]) -> super::Rect {
+-    let scale = (w / iw).min(h / ih);
+-    [
+-        x + (w - iw * scale) * 0.5,
+-        y + (h - ih * scale) * 0.5,
+-        iw * scale,
+-        ih * scale,
+-    ]
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn numbered_resources_and_numbered_layers_keep_distinct_identities() {
+-        let names = [
+-            "SR_ALS_1",
+-            "SR_ALS_NAME",
+-            "CGSH23",
+-            "CGNG13Z",
+-            "BG107N",
+-            "BG007N1",
+-        ];
+-        let pack = Pack {
+-            files: Vec::new(),
+-            by_name: names
+-                .iter()
+-                .enumerate()
+-                .map(|(i, id)| (id.to_string(), i))
+-                .collect(),
+-            failure: Default::default(),
+-        };
+-        let named = pack.key("sr_als_1").unwrap();
+-        assert_eq!((named.file, named.cut), (0, 0));
+-        let layer = pack.key("SR_ALS_NAME_2").unwrap();
+-        assert_eq!((layer.file, layer.cut), (1, 2));
+-        assert_eq!(pack.key("CGSH23F3").unwrap().face, Some(3));
+-        assert_eq!(pack.key("CGNG13Z_WINDOW_RIGHT"), pack.key("CGNG13Z"));
+-        assert_ne!(pack.key("BG107N"), pack.key("BG007N1"));
+-    }
+-}
++//! Player-owned artwork, indexed once and decoded only when a shot uses it.
++mod g00;
++
++use anyhow::{Context, Result, bail, ensure};
++use image::RgbaImage;
++use std::{
++    borrow::Cow,
++    collections::HashMap,
++    fs::File as ResourceFile,
++    io::Read,
++    path::{Path, PathBuf},
++    sync::{OnceLock, atomic::AtomicBool},
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct Key {
++    file: usize,
++    cut: usize,
++    face: Option<usize>,
++}
++
++struct File {
++    path: PathBuf,
++    size: OnceLock<[u32; 2]>,
++}
++
++pub(crate) struct Pack {
++    pub failure: std::sync::Mutex<Option<String>>,
++    by_name: HashMap<String, usize>,
++    files: Vec<File>,
++}
++
++impl Pack {
++    /// 这张原版图对应的资源名（`BG001`），与剧本里 `bg BG001` 同名。
++    ///
++    /// 副屏的色相指纹按资源名索引，所以要从这层把名字带出去——
++    /// 上层只有 `Key { file, cut, face }`，看不出是哪张背景。
++    pub(crate) fn name_of(&self, key: Key) -> Option<String> {
++        let file = self.files.get(key.file)?;
++        Some(
++            file.path
++                .file_stem()?
++                .to_string_lossy()
++                .to_ascii_uppercase(),
++        )
++    }
++
++    pub fn open(root: &Path, cancel: &AtomicBool) -> Result<Self> {
++        let mut files = Vec::new();
++        let mut by_name = HashMap::new();
++        let index = |name: &Path, path: PathBuf| -> std::io::Result<()> {
++            if name
++                .extension()
++                .is_some_and(|s| s.eq_ignore_ascii_case("g00"))
++            {
++                let id = name
++                    .file_stem()
++                    .unwrap()
++                    .to_string_lossy()
++                    .to_ascii_uppercase();
++                if by_name.insert(id.clone(), files.len()).is_some() {
++                    return Err(std::io::Error::other(format!(
++                        "检测到多份 {id}，请选择单份原版游戏目录"
++                    )));
++                }
++                files.push(File {
++                    path,
++                    size: OnceLock::new(),
++                });
++            }
++            Ok(())
++        };
++        #[cfg(target_os = "android")]
++        crate::audio::documents::walk(root, cancel, true, index)?;
++        #[cfg(not(target_os = "android"))]
++        {
++            let mut index = index;
++            let mut dirs = vec![root.to_owned()];
++            let mut visited = 0;
++            while let Some(dir) = dirs.pop() {
++                ensure!(
++                    !cancel.load(std::sync::atomic::Ordering::Relaxed),
++                    "检查已取消"
++                );
++                visited += 1;
++                ensure!(visited <= 8192, "请选择《CLANNAD》的安装目录");
++                for entry in std::fs::read_dir(dir)? {
++                    let entry = entry?;
++                    let kind = entry.file_type()?;
++                    if kind.is_dir() {
++                        dirs.push(entry.path());
++                    } else if kind.is_file() {
++                        index(Path::new(&entry.file_name()), entry.path())?;
++                    }
++                }
++            }
++        }
++        ensure!(
++            by_name.contains_key("BG011") && by_name.contains_key("FGNG01A"),
++            "所选目录缺少原版美术，请选择完整的原版游戏目录"
++        );
++        let pack = Self {
++            files,
++            by_name,
++            failure: Default::default(),
++        };
++        for id in ["BG011", "FGNG01A"] {
++            let file = &pack.files[pack.by_name[id]];
++            let mut header = [0; 5];
++            open_file(&file.path)?.read_exact(&mut header)?;
++            let size = g00::size(&header)?.map(|n| n as u32);
++            let _ = file.size.set(size);
++        }
++        Ok(pack)
++    }
++
++    pub fn key(&self, id: &str) -> Option<Key> {
++        let name = if id.bytes().any(|b| b.is_ascii_lowercase()) {
++            Cow::Owned(id.to_ascii_uppercase())
++        } else {
++            Cow::Borrowed(id)
++        };
++        let id = name.as_ref();
++        if let Some(&file) = self.by_name.get(id) {
++            return Some(Key {
++                file,
++                cut: 0,
++                face: None,
++            });
++        }
++        let mut cut = 0;
++        let mut face = None;
++        let name = if let Some(n) = id.strip_prefix("CGSH23F") {
++            face = Some(n.parse().ok()?);
++            "CGSH23"
++        } else if let Some(base) = id.strip_suffix("_WINDOW_RIGHT") {
++            base
++        } else if id.starts_with("SR_")
++            && let Some((base, n)) = id.rsplit_once('_')
++            && let Ok(part) = n.parse()
++        {
++            cut = part;
++            base
++        } else {
++            id
++        };
++        Some(Key {
++            file: *self.by_name.get(name)?,
++            cut,
++            face,
++        })
++    }
++
++    pub fn picture(&self, id: &str) -> Option<(Key, [f32; 2])> {
++        let result = self
++            .key(id)
++            .and_then(|key| self.size(key).map(|size| (key, size)));
++        if result.is_none() {
++            self.failure
++                .lock()
++                .unwrap()
++                .get_or_insert_with(|| format!("缺少或无法读取 {id}.g00"));
++        }
++        result
++    }
++
++    pub fn pattern(&self, id: &str, cut: usize) -> Option<Key> {
++        Some(Key {
++            cut,
++            ..self.key(id)?
++        })
++    }
++
++    pub fn size(&self, key: Key) -> Option<[f32; 2]> {
++        let file = self.files.get(key.file)?;
++        // A new frame is presented only after its decoder has published the real dimensions.
++        Some(
++            file.size
++                .get()
++                .copied()
++                .unwrap_or([1280, 960])
++                .map(|v| v as f32),
++        )
++    }
++
++    fn layer(&self, file: usize, cut: usize) -> Result<RgbaImage> {
++        let path = &self.files.get(file).context("原版图片索引已失效")?.path;
++        let mut bytes = Vec::new();
++        let mut stream = open_file(path)?.take((128 << 20) + 1);
++        stream.read_to_end(&mut bytes)?;
++        ensure!(bytes.len() <= 128 << 20, "原版图片过大");
++        g00::decode(&bytes, cut).with_context(|| format!("无法读取原画 {}", path.display()))
++    }
++
++    pub fn decode(&self, key: Key) -> Result<RgbaImage> {
++        let mut image = self.layer(key.file, key.cut)?;
++        if let Some(cut) = key.face {
++            let Some(&file) = self.by_name.get("SSHREN10") else {
++                bail!("缺少春原表情图 SSHREN10")
++            };
++            let face = self.layer(file, cut)?;
++            // seen9077 creates the facial overlay at this position on CGSH23's original canvas.
++            image::imageops::overlay(&mut image, &face, 488, 222);
++        }
++        let _ = self.files[key.file]
++            .size
++            .set([image.width(), image.height()]);
++        Ok(image)
++    }
++}
++
++fn open_file(path: &Path) -> std::io::Result<ResourceFile> {
++    #[cfg(target_os = "android")]
++    {
++        crate::audio::documents::open(path)
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        ResourceFile::open(path)
++    }
++}
++
++/// Fit the entire source into a viewport; use the same scale on both axes.
++pub(crate) fn fit([x, y, w, h]: super::Rect, [iw, ih]: [f32; 2]) -> super::Rect {
++    let scale = (w / iw).min(h / ih);
++    [
++        x + (w - iw * scale) * 0.5,
++        y + (h - ih * scale) * 0.5,
++        iw * scale,
++        ih * scale,
++    ]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn numbered_resources_and_numbered_layers_keep_distinct_identities() {
++        let names = [
++            "SR_ALS_1",
++            "SR_ALS_NAME",
++            "CGSH23",
++            "CGNG13Z",
++            "BG107N",
++            "BG007N1",
++        ];
++        let pack = Pack {
++            files: Vec::new(),
++            by_name: names
++                .iter()
++                .enumerate()
++                .map(|(i, id)| (id.to_string(), i))
++                .collect(),
++            failure: Default::default(),
++        };
++        let named = pack.key("sr_als_1").unwrap();
++        assert_eq!((named.file, named.cut), (0, 0));
++        let layer = pack.key("SR_ALS_NAME_2").unwrap();
++        assert_eq!((layer.file, layer.cut), (1, 2));
++        assert_eq!(pack.key("CGSH23F3").unwrap().face, Some(3));
++        assert_eq!(pack.key("CGNG13Z_WINDOW_RIGHT"), pack.key("CGNG13Z"));
++        assert_ne!(pack.key("BG107N"), pack.key("BG007N1"));
++    }
++}
+diff --git a/src/render/textures.rs b/src/render/textures.rs
+index 8b1b7bd..6ce1ca5 100644
+--- a/src/render/textures.rs
++++ b/src/render/textures.rs
+@@ -1,422 +1,614 @@
+-//! Upload only artwork used by the current frame; keep a small GPU cache.
+-use super::{
+-    PresentedArtwork, Quad, hd_art,
+-    original_art::{Key, Pack},
+-};
+-use anyhow::{Result, ensure};
+-use image::RgbaImage;
+-use std::{
+-    borrow::Cow,
+-    collections::{HashMap, HashSet},
+-    sync::{Arc, mpsc},
+-};
+-use wgpu::util::DeviceExt;
+-mod thumbnails;
+-mod originals;
+-
+-const HD_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+-const HD_PENDING_LIMIT: usize = 2;
+-
+-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+-struct HdKey {
+-    entry: usize,
+-    edge: u32,
+-}
+-
+-struct HdRequest {
+-    key: HdKey,
+-    standard: &'static [u8],
+-    source: Option<&'static str>,
+-}
+-
+-struct HdTexture {
+-    group: wgpu::BindGroup,
+-    scale: u32,
+-    bytes: u64,
+-    last_used: u64,
+-}
+-
+-struct HdCache {
+-    pack: Arc<hd_art::Pack>,
+-    entries: Vec<Option<usize>>,
+-    requests: mpsc::Sender<HdRequest>,
+-    results: mpsc::Receiver<(HdKey, Result<RgbaImage>)>,
+-    pending: HashSet<HdKey>,
+-    unavailable: HashSet<usize>,
+-    textures: HashMap<HdKey, HdTexture>,
+-    edge: u32,
+-}
+-
+-impl HdCache {
+-    fn new(pack: Arc<hd_art::Pack>, sources: &[Option<&str>]) -> Option<Self> {
+-        let (requests, work) = mpsc::channel::<HdRequest>();
+-        let (completed, results) = mpsc::channel();
+-        let worker_pack = pack.clone();
+-        std::thread::Builder::new()
+-            .name("hd-artwork".into())
+-            .spawn(move || {
+-                while let Ok(HdRequest {
+-                    key,
+-                    standard,
+-                    source,
+-                }) = work.recv()
+-                {
+-                    if completed
+-                        .send((
+-                            key,
+-                            worker_pack.decode(key.entry, standard, source, key.edge),
+-                        ))
+-                        .is_err()
+-                    {
+-                        break;
+-                    }
+-                }
+-            })
+-            .ok()?;
+-        Some(Self {
+-            pack: pack.clone(),
+-            entries: sources
+-                .iter()
+-                .map(|source| source.and_then(|path| pack.entry(path)))
+-                .collect(),
+-            requests,
+-            results,
+-            pending: HashSet::new(),
+-            unavailable: HashSet::new(),
+-            textures: HashMap::new(),
+-            edge: 0,
+-        })
+-    }
+-
+-    fn key(&self, quad: &Quad) -> Option<HdKey> {
+-        if self.edge == 0 || quad.original.is_some() || quad.standard_art || quad.thumbnail {
+-            return None;
+-        }
+-        Some(HdKey {
+-            entry: self.entries.get(quad.texture).copied().flatten()?,
+-            edge: self.edge,
+-        })
+-    }
+-
+-    fn trim(&mut self, active: &HashSet<HdKey>) {
+-        let mut resident: u64 = self.textures.values().map(|texture| texture.bytes).sum();
+-        if resident <= HD_CACHE_BYTES {
+-            return;
+-        }
+-        let mut candidates = self
+-            .textures
+-            .iter()
+-            .map(|(&key, texture)| (active.contains(&key), texture.last_used, key))
+-            .collect::<Vec<_>>();
+-        candidates.sort_unstable_by_key(|&(active, last_used, _)| (active, last_used));
+-        for (_, _, key) in candidates {
+-            resident -= self.textures.remove(&key).unwrap().bytes;
+-            if resident <= HD_CACHE_BYTES {
+-                break;
+-            }
+-        }
+-    }
+-}
+-
+-pub(super) struct TextureCache {
+-    originals: Option<originals::Cache>,
+-    layout: wgpu::BindGroupLayout,
+-    sampler: wgpu::Sampler,
+-    bytes: Vec<Option<&'static [u8]>>,
+-    artwork_paths: Vec<Option<&'static str>>,
+-    groups: Vec<Option<wgpu::BindGroup>>,
+-    last_used: Vec<u64>,
+-    frame: u64,
+-    hd: Option<HdCache>,
+-    thumbnails: thumbnails::Cache,
+-}
+-
+-impl TextureCache {
+-    pub fn new(
+-        layout: wgpu::BindGroupLayout,
+-        sampler: wgpu::Sampler,
+-        bytes: Vec<Option<&'static [u8]>>,
+-        sources: Vec<Option<&'static str>>,
+-    ) -> Result<Self> {
+-        let count = bytes.len();
+-        Ok(Self {
+-            layout,
+-            sampler,
+-            bytes,
+-            hd: hd_art::installed().and_then(|pack| HdCache::new(pack, &sources)),
+-            artwork_paths: sources,
+-            originals: None,
+-            groups: (0..count).map(|_| None).collect(),
+-            last_used: vec![0; count],
+-            frame: 0,
+-            thumbnails: thumbnails::Cache::new()?,
+-        })
+-    }
+-    pub fn prepare(
+-        &mut self,
+-        device: &wgpu::Device,
+-        queue: &wgpu::Queue,
+-        quads: &[Quad],
+-        original_pack: Option<&Arc<Pack>>,
+-        hd_enabled: bool,
+-        scale: f32,
+-    ) -> Result<bool> {
+-        self.frame += 1;
+-        #[cfg(target_os = "android")]
+-        {
+-            let installed = hd_art::installed();
+-            let same = match (&self.hd, &installed) {
+-                (Some(cache), Some(pack)) => Arc::ptr_eq(&cache.pack, pack),
+-                (None, None) => true,
+-                _ => false,
+-            };
+-            if !same {
+-                self.hd = installed.and_then(|pack| HdCache::new(pack, &self.artwork_paths));
+-            }
+-        }
+-        if let Some(pack) = original_pack {
+-            if self.originals.as_ref().is_none_or(|cache| !Arc::ptr_eq(&cache.pack, pack)) {
+-                self.originals = match originals::Cache::new(pack.clone()) {
+-                    Ok(cache) => Some(cache),
+-                    Err(error) => {
+-                        *pack.failure.lock().unwrap() = Some(error.to_string());
+-                        return Ok(false);
+-                    }
+-                };
+-            }
+-            match self.originals.as_mut().unwrap().prepare(device, queue, &self.layout, &self.sampler, quads, self.frame) {
+-                Ok(true) => {}
+-                Ok(false) => return Ok(false),
+-                Err(error) => {
+-                    *pack.failure.lock().unwrap() = Some(format!("{error:#}"));
+-                    return Ok(false);
+-                }
+-            }
+-        } else {
+-            self.originals = None;
+-        }
+-        self.thumbnails.prepare(device, queue, &self.layout, &self.sampler, quads, &self.bytes, self.frame);
+-        if let Some(hd) = &mut self.hd {
+-            // Choose a sampling size for the current viewport. Decode one source
+-            // at a time off the render thread while the bundled art remains visible.
+-            let desired = super::W * scale * 1.25;
+-            hd.edge = if hd_enabled {
+-                // Pack sources can be up to 2048 px before upscaling.
+-                [2160, 2880, 4096]
+-                    .into_iter()
+-                    .find(|&edge| edge as f32 >= desired)
+-                    .unwrap_or(4096)
+-                    .min(device.limits().max_texture_dimension_2d)
+-            } else {
+-                0
+-            };
+-            hd.textures.retain(|key, _| key.edge == hd.edge);
+-            let active = quads
+-                .iter()
+-                .filter_map(|quad| hd.key(quad))
+-                .collect::<HashSet<_>>();
+-            while let Ok((key, result)) = hd.results.try_recv() {
+-                hd.pending.remove(&key);
+-                match result {
+-                    Ok(image) if active.contains(&key) => {
+-                        #[cfg(debug_assertions)]
+-                        eprintln!(
+-                            "HD artwork: {} ({}x{})",
+-                            hd.pack.path(key.entry).display(),
+-                            image.width(),
+-                            image.height()
+-                        );
+-                        hd.textures.insert(
+-                            key,
+-                            HdTexture {
+-                                bytes: u64::from(image.width()) * u64::from(image.height()) * 4,
+-                                group: upload(device, queue, &self.layout, &self.sampler, &image),
+-                                scale: hd.pack.scale(key.entry),
+-                                last_used: self.frame,
+-                            },
+-                        );
+-                    }
+-                    Ok(_) => {}
+-                    Err(error) => {
+-                        #[cfg(debug_assertions)]
+-                        eprintln!(
+-                            "HD fallback: {}: {error}",
+-                            hd.pack.path(key.entry).display()
+-                        );
+-                        let _ = error;
+-                        hd.unavailable.insert(key.entry);
+-                    }
+-                }
+-            }
+-            hd.trim(&active);
+-            for quad in quads {
+-                let Some(key) = hd.key(quad) else { continue };
+-                if let Some(texture) = hd.textures.get_mut(&key) {
+-                    texture.last_used = self.frame;
+-                } else if hd.pending.len() < HD_PENDING_LIMIT
+-                    && !hd.unavailable.contains(&key.entry)
+-                    && let Some(standard) = self.bytes[quad.texture]
+-                    && hd.pending.insert(key)
+-                {
+-                    if hd
+-                        .requests
+-                        .send(HdRequest {
+-                            key,
+-                            standard,
+-                            source: self.artwork_paths[quad.texture],
+-                        })
+-                        .is_err()
+-                    {
+-                        hd.pending.remove(&key);
+-                        hd.unavailable.insert(key.entry);
+-                    }
+-                }
+-            }
+-        }
+-        let used: HashSet<_> = quads
+-            .iter()
+-            .filter(|quad| {
+-                !quad.thumbnail
+-                    && self.hd_texture(quad).is_none()
+-                    && quad.original.is_none()
+-            })
+-            .map(|quad| quad.texture)
+-            .collect();
+-        for &index in &used {
+-            ensure!(
+-                index < self.bytes.len(),
+-                "Invalid artwork texture index {index}"
+-            );
+-            self.last_used[index] = self.frame;
+-            if self.groups[index].is_some() {
+-                continue;
+-            }
+-            let image = if index == super::TITLE_LETTERS_TEXTURE {
+-                Cow::Borrowed(&crate::title_lettering::ATLAS.image)
+-            } else if (super::TIMELINE_NAV_TEXTURE..super::TIMELINE_NAV_TEXTURE + 3)
+-                .contains(&index)
+-            {
+-                Cow::Owned(crate::ui::timeline_navigation_texture(
+-                    index - super::TIMELINE_NAV_TEXTURE,
+-                ))
+-            } else if (clannad_remake::credits::texture_start()
+-                ..clannad_remake::credits::texture_start() + clannad_remake::credits::PHOTO_COUNT)
+-                .contains(&index)
+-            {
+-                Cow::Owned(clannad_remake::credits::photo_image(
+-                    index - clannad_remake::credits::texture_start(),
+-                )?)
+-            } else if let Some(bytes) = self.bytes[index] {
+-                Cow::Owned(image::load_from_memory(bytes)?.to_rgba8())
+-            } else {
+-                Cow::Owned(image::RgbaImage::from_pixel(
+-                    1,
+-                    1,
+-                    image::Rgba([255, 255, 255, 255]),
+-                ))
+-            };
+-            self.groups[index] = Some(upload(device, queue, &self.layout, &self.sampler, &image));
+-        }
+-        let mut resident = self.groups.iter().filter(|g| g.is_some()).count();
+-        let limit = 24.max(used.len());
+-        if resident > limit {
+-            let mut candidates: Vec<_> = self
+-                .groups
+-                .iter()
+-                .enumerate()
+-                .filter(|(i, g)| g.is_some() && !used.contains(i))
+-                .map(|(i, _)| (self.last_used[i], i))
+-                .collect();
+-            candidates.sort_unstable();
+-            for (_, index) in candidates {
+-                self.groups[index] = None;
+-                resident -= 1;
+-                if resident <= limit {
+-                    break;
+-                }
+-            }
+-        }
+-        Ok(true)
+-    }
+-    fn hd_texture(&self, quad: &Quad) -> Option<&HdTexture> {
+-        let hd = self.hd.as_ref()?;
+-        hd.textures.get(&hd.key(quad)?)
+-    }
+-    pub fn get(&self, quad: &Quad, presented: &mut Vec<PresentedArtwork>) -> &wgpu::BindGroup {
+-        let hd = self.hd_texture(quad);
+-        if (quad.tint[3] > 0. || quad.bottom_tint[3] > 0.)
+-            && (!quad.thumbnail || self.thumbnails.ready(quad.texture))
+-            && let Some(&Some(path)) = self.artwork_paths.get(quad.texture)
+-        {
+-            let variant = if quad.original.is_some()
+-            {
+-                "original"
+-            } else {
+-                match hd {
+-                    Some(texture) if texture.scale == 4 => "4x",
+-                    Some(_) => "1x-pack",
+-                    None => "standard",
+-                }
+-            };
+-            let artwork = PresentedArtwork { path, variant };
+-            if !presented.contains(&artwork) {
+-                presented.push(artwork);
+-            }
+-        }
+-        if let Some(group) = quad.original.and_then(|k| self.originals.as_ref()?.get(k)) {
+-            return group;
+-        }
+-        if quad.thumbnail {
+-            return self.thumbnails.get(quad.texture);
+-        }
+-        hd.map(|texture| &texture.group).unwrap_or_else(|| {
+-            self.groups[quad.texture]
+-                .as_ref()
+-                .expect("current frame texture uploaded")
+-        })
+-    }
+-}
+-
+-fn upload(
+-    device: &wgpu::Device,
+-    queue: &wgpu::Queue,
+-    layout: &wgpu::BindGroupLayout,
+-    sampler: &wgpu::Sampler,
+-    image: &RgbaImage,
+-) -> wgpu::BindGroup {
+-    let (width, height) = image.dimensions();
+-    let texture = device.create_texture_with_data(
+-        queue,
+-        &wgpu::TextureDescriptor {
+-            label: Some("current artwork"),
+-            size: wgpu::Extent3d {
+-                width,
+-                height,
+-                depth_or_array_layers: 1,
+-            },
+-            mip_level_count: 1,
+-            sample_count: 1,
+-            dimension: wgpu::TextureDimension::D2,
+-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+-            view_formats: &[],
+-        },
+-        wgpu::util::TextureDataOrder::LayerMajor,
+-        image.as_raw(),
+-    );
+-    let view = texture.create_view(&Default::default());
+-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+-        label: Some("cached artwork"),
+-        layout,
+-        entries: &[
+-            wgpu::BindGroupEntry {
+-                binding: 0,
+-                resource: wgpu::BindingResource::TextureView(&view),
+-            },
+-            wgpu::BindGroupEntry {
+-                binding: 1,
+-                resource: wgpu::BindingResource::Sampler(sampler),
+-            },
+-        ],
+-    })
+-}
++//! Upload only artwork used by the current frame; keep a small GPU cache.
++use super::{
++    PresentedArtwork, Quad, hd_art,
++    original_art::{Key, Pack},
++};
++use anyhow::{Result, ensure};
++use image::RgbaImage;
++use std::{
++    borrow::Cow,
++    collections::{HashMap, HashSet},
++    sync::{Arc, mpsc},
++};
++use wgpu::util::DeviceExt;
++mod thumbnails;
++mod originals;
++
++const HD_CACHE_BYTES: u64 = 256 * 1024 * 1024;
++const HD_PENDING_LIMIT: usize = 2;
++
++/// 场景色相指纹：资源名（`BG031`）→ 主色相 + 平均亮度。
++///
++/// 副屏的「色相染纸」只需要这两个数，不需要像素本身。在贴图**首次上传**
++/// 时顺手算一次（2304 个采样点，不到 0.1 ms），之后整场剧情都命中缓存——
++/// 换场景不会重新解码图，也不会给渲染线程加活。
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct SceneTint {
++    /// 主色相，0..360 度。
++    pub hue: f32,
++    /// 平均相对亮度，0..1。
++    pub lum: f32,
++    /// 算不出来（纯黑、纯白、灰度图）时为 false。
++    pub valid: bool,
++}
++
++static SCENE_TINTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, SceneTint>>> =
++    std::sync::OnceLock::new();
++
++fn scene_tints() -> &'static std::sync::Mutex<HashMap<String, SceneTint>> {
++    SCENE_TINTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
++}
++
++/// 按资源名查指纹。查不到时返回 `None`，副屏保持上一次的颜色而不是闪一下。
++pub(crate) fn scene_tint(name: &str) -> Option<SceneTint> {
++    if name.is_empty() {
++        return None;
++    }
++    let map = scene_tints().lock().ok()?;
++    map.get(name)
++        .or_else(|| map.get(art_key(name)))
++        .copied()
++        .filter(|tint| tint.valid)
++}
++
++/// `assets/art/may01-02/BG031.png` → `BG031`。
++fn art_key(path: &str) -> &str {
++    path.rsplit(['/', '\\'])
++        .next()
++        .unwrap_or(path)
++        .split('.')
++        .next()
++        .unwrap_or(path)
++}
++
++fn linear(channel: f32) -> f32 {
++    if channel <= 0.039_28 {
++        channel / 12.92
++    } else {
++        ((channel + 0.055) / 1.055).powf(2.4)
++    }
++}
++
++fn hue_of(r: f32, g: f32, b: f32, max: f32, min: f32) -> f32 {
++    let delta = max - min;
++    if delta <= f32::EPSILON {
++        return 0.;
++    }
++    let h = if max == r {
++        ((g - b) / delta).rem_euclid(6.)
++    } else if max == g {
++        (b - r) / delta + 2.
++    } else {
++        (r - g) / delta + 4.
++    };
++    (h * 60.).rem_euclid(360.)
++}
++
++/// 64×36 均匀取样：够代表整幅画面，又不至于在低端 SoC 上卡一下。
++///
++/// 取的是**色调最浓的那两成像素**的加权平均色相，不是直方图峰值。
++/// 峰值会让「蓝天占四分之一」的画面被天空吃掉，取平均才像这张图的整体氛围；
++/// 只取前两成，则是为了不让大面积灰路面、白天空把色相拉平。
++fn tint_of(image: &RgbaImage) -> SceneTint {
++    const GRID_W: u32 = 64;
++    const GRID_H: u32 = 36;
++    let (image_w, image_h) = (image.width().max(1), image.height().max(1));
++
++    let mut colored: Vec<(f32, f32)> = Vec::with_capacity((GRID_W * GRID_H) as usize);
++    let mut luminance = 0f32;
++    let mut samples = 0f32;
++
++    for row in 0..GRID_H {
++        let y = (((row as f32 + 0.5) / GRID_H as f32) * image_h as f32) as u32;
++        let y = y.min(image_h - 1);
++        for column in 0..GRID_W {
++            let x = (((column as f32 + 0.5) / GRID_W as f32) * image_w as f32) as u32;
++            let x = x.min(image_w - 1);
++            let [r, g, b, _] = image.get_pixel(x, y).0;
++            let (r, g, b) = (r as f32 / 255., g as f32 / 255., b as f32 / 255.);
++            let max = r.max(g).max(b);
++            let min = r.min(g).min(b);
++            let saturation = if max <= f32::EPSILON {
++                0.
++            } else {
++                (max - min) / max
++            };
++            // 接近黑、接近白、接近灰的像素没有可用的色相——它们只会把
++            // 平均色拉平，最后算出一个「什么都不是」的灰。
++            if saturation > 0.08 && max > 0.12 {
++                let weight = saturation * saturation * max;
++                colored.push((hue_of(r, g, b, max, min), weight));
++            }
++            luminance += 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
++            samples += 1.;
++        }
++    }
++
++    let lum = if samples > 0. { luminance / samples } else { 0. };
++    if colored.is_empty() {
++        return SceneTint {
++            hue: 0.,
++            lum,
++            valid: false,
++        };
++    }
++    // 按权重取前两成，再做圆周平均：单靠一个峰值会在跨色相的场景里跳来跳去。
++    colored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
++    let keep = (colored.len() as f32 * 0.2).ceil() as usize;
++    let keep = keep.clamp(1, colored.len());
++    let mut x = 0f32;
++    let mut y = 0f32;
++    let mut weight = 0f32;
++    for &(hue, item) in &colored[..keep] {
++        let angle = hue.to_radians();
++        x += angle.cos() * item;
++        y += angle.sin() * item;
++        weight += item;
++    }
++    let hue = if weight > f32::EPSILON {
++        y.atan2(x).to_degrees().rem_euclid(360.)
++    } else {
++        colored[0].0
++    };
++
++    SceneTint {
++        hue,
++        lum,
++        valid: true,
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct HdKey {
++    entry: usize,
++    edge: u32,
++}
++
++struct HdRequest {
++    key: HdKey,
++    standard: &'static [u8],
++    source: Option<&'static str>,
++}
++
++struct HdTexture {
++    group: wgpu::BindGroup,
++    scale: u32,
++    bytes: u64,
++    last_used: u64,
++}
++
++struct HdCache {
++    pack: Arc<hd_art::Pack>,
++    entries: Vec<Option<usize>>,
++    requests: mpsc::Sender<HdRequest>,
++    results: mpsc::Receiver<(HdKey, Result<RgbaImage>)>,
++    pending: HashSet<HdKey>,
++    unavailable: HashSet<usize>,
++    textures: HashMap<HdKey, HdTexture>,
++    edge: u32,
++}
++
++impl HdCache {
++    fn new(pack: Arc<hd_art::Pack>, sources: &[Option<&str>]) -> Option<Self> {
++        let (requests, work) = mpsc::channel::<HdRequest>();
++        let (completed, results) = mpsc::channel();
++        let worker_pack = pack.clone();
++        std::thread::Builder::new()
++            .name("hd-artwork".into())
++            .spawn(move || {
++                while let Ok(HdRequest {
++                    key,
++                    standard,
++                    source,
++                }) = work.recv()
++                {
++                    if completed
++                        .send((
++                            key,
++                            worker_pack.decode(key.entry, standard, source, key.edge),
++                        ))
++                        .is_err()
++                    {
++                        break;
++                    }
++                }
++            })
++            .ok()?;
++        Some(Self {
++            pack: pack.clone(),
++            entries: sources
++                .iter()
++                .map(|source| source.and_then(|path| pack.entry(path)))
++                .collect(),
++            requests,
++            results,
++            pending: HashSet::new(),
++            unavailable: HashSet::new(),
++            textures: HashMap::new(),
++            edge: 0,
++        })
++    }
++
++    fn key(&self, quad: &Quad) -> Option<HdKey> {
++        if self.edge == 0 || quad.original.is_some() || quad.standard_art || quad.thumbnail {
++            return None;
++        }
++        Some(HdKey {
++            entry: self.entries.get(quad.texture).copied().flatten()?,
++            edge: self.edge,
++        })
++    }
++
++    fn trim(&mut self, active: &HashSet<HdKey>) {
++        let mut resident: u64 = self.textures.values().map(|texture| texture.bytes).sum();
++        if resident <= HD_CACHE_BYTES {
++            return;
++        }
++        let mut candidates = self
++            .textures
++            .iter()
++            .map(|(&key, texture)| (active.contains(&key), texture.last_used, key))
++            .collect::<Vec<_>>();
++        candidates.sort_unstable_by_key(|&(active, last_used, _)| (active, last_used));
++        for (_, _, key) in candidates {
++            resident -= self.textures.remove(&key).unwrap().bytes;
++            if resident <= HD_CACHE_BYTES {
++                break;
++            }
++        }
++    }
++}
++
++pub(super) struct TextureCache {
++    originals: Option<originals::Cache>,
++    layout: wgpu::BindGroupLayout,
++    sampler: wgpu::Sampler,
++    bytes: Vec<Option<&'static [u8]>>,
++    artwork_paths: Vec<Option<&'static str>>,
++    groups: Vec<Option<wgpu::BindGroup>>,
++    last_used: Vec<u64>,
++    frame: u64,
++    hd: Option<HdCache>,
++    thumbnails: thumbnails::Cache,
++}
++
++impl TextureCache {
++    pub fn new(
++        layout: wgpu::BindGroupLayout,
++        sampler: wgpu::Sampler,
++        bytes: Vec<Option<&'static [u8]>>,
++        sources: Vec<Option<&'static str>>,
++    ) -> Result<Self> {
++        let count = bytes.len();
++        Ok(Self {
++            layout,
++            sampler,
++            bytes,
++            hd: hd_art::installed().and_then(|pack| HdCache::new(pack, &sources)),
++            artwork_paths: sources,
++            originals: None,
++            groups: (0..count).map(|_| None).collect(),
++            last_used: vec![0; count],
++            frame: 0,
++            thumbnails: thumbnails::Cache::new()?,
++        })
++    }
++    pub fn prepare(
++        &mut self,
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        quads: &[Quad],
++        original_pack: Option<&Arc<Pack>>,
++        hd_enabled: bool,
++        scale: f32,
++    ) -> Result<bool> {
++        self.frame += 1;
++        #[cfg(target_os = "android")]
++        {
++            let installed = hd_art::installed();
++            let same = match (&self.hd, &installed) {
++                (Some(cache), Some(pack)) => Arc::ptr_eq(&cache.pack, pack),
++                (None, None) => true,
++                _ => false,
++            };
++            if !same {
++                self.hd = installed.and_then(|pack| HdCache::new(pack, &self.artwork_paths));
++            }
++        }
++        if let Some(pack) = original_pack {
++            if self.originals.as_ref().is_none_or(|cache| !Arc::ptr_eq(&cache.pack, pack)) {
++                self.originals = match originals::Cache::new(pack.clone()) {
++                    Ok(cache) => Some(cache),
++                    Err(error) => {
++                        *pack.failure.lock().unwrap() = Some(error.to_string());
++                        return Ok(false);
++                    }
++                };
++            }
++            match self.originals.as_mut().unwrap().prepare(device, queue, &self.layout, &self.sampler, quads, self.frame) {
++                Ok(true) => {}
++                Ok(false) => return Ok(false),
++                Err(error) => {
++                    *pack.failure.lock().unwrap() = Some(format!("{error:#}"));
++                    return Ok(false);
++                }
++            }
++        } else {
++            self.originals = None;
++        }
++        self.thumbnails.prepare(device, queue, &self.layout, &self.sampler, quads, &self.bytes, self.frame);
++        if let Some(hd) = &mut self.hd {
++            // Choose a sampling size for the current viewport. Decode one source
++            // at a time off the render thread while the bundled art remains visible.
++            let desired = super::W * scale * 1.25;
++            hd.edge = if hd_enabled {
++                // Pack sources can be up to 2048 px before upscaling.
++                [2160, 2880, 4096]
++                    .into_iter()
++                    .find(|&edge| edge as f32 >= desired)
++                    .unwrap_or(4096)
++                    .min(device.limits().max_texture_dimension_2d)
++            } else {
++                0
++            };
++            hd.textures.retain(|key, _| key.edge == hd.edge);
++            // 一边收集活跃的 HD key，一边记住「图集条目 → 普通贴图索引」：
++            // 色相指纹要靠它换回 `artwork_paths` 里的资源名。
++            let mut active = HashSet::new();
++            let mut entry_texture = HashMap::new();
++            for quad in quads {
++                if let Some(key) = hd.key(quad) {
++                    active.insert(key);
++                    entry_texture.insert(key.entry, quad.texture);
++                }
++            }
++            while let Ok((key, result)) = hd.results.try_recv() {
++                hd.pending.remove(&key);
++                match result {
++                    Ok(image) if active.contains(&key) => {
++                        #[cfg(debug_assertions)]
++                        eprintln!(
++                            "HD artwork: {} ({}x{})",
++                            hd.pack.path(key.entry).display(),
++                            image.width(),
++                            image.height()
++                        );
++                        // 背景默认走 HD 路径：这一支才是真正在屏上的那张图，
++                        // 指纹必须在这里算，否则 `used` 循环根本不会碰它。
++                        // 资源名优先从 `artwork_paths` 反查（打包资源和 HD 图共用
++                        // 一套索引），查不到再退回图集自己的相对路径。
++                        let mut stem = entry_texture
++                            .get(&key.entry)
++                            .copied()
++                            .and_then(|texture| self.artwork_paths.get(texture).copied().flatten())
++                            .map(art_key)
++                            .filter(|stem| !stem.is_empty())
++                            .map(str::to_owned);
++                        if stem.is_none() {
++                            let path = hd.pack.path(key.entry).to_string_lossy().into_owned();
++                            let fallback = art_key(&path);
++                            if !fallback.is_empty() {
++                                stem = Some(fallback.to_owned());
++                            }
++                        }
++                        if let Some(stem) = stem
++                            && let Ok(mut tints) = scene_tints().lock()
++                            && !tints.contains_key(&stem)
++                        {
++                            let tint = tint_of(&image);
++                            eprintln!(
++                                "SCENE_TINT {} hue={:.1} lum={:.2} valid={}",
++                                stem, tint.hue, tint.lum, tint.valid
++                            );
++                            tints.insert(stem, tint);
++                        }
++                        hd.textures.insert(
++                            key,
++                            HdTexture {
++                                bytes: u64::from(image.width()) * u64::from(image.height()) * 4,
++                                group: upload(device, queue, &self.layout, &self.sampler, &image),
++                                scale: hd.pack.scale(key.entry),
++                                last_used: self.frame,
++                            },
++                        );
++                    }
++                    Ok(_) => {}
++                    Err(error) => {
++                        #[cfg(debug_assertions)]
++                        eprintln!(
++                            "HD fallback: {}: {error}",
++                            hd.pack.path(key.entry).display()
++                        );
++                        let _ = error;
++                        hd.unavailable.insert(key.entry);
++                    }
++                }
++            }
++            hd.trim(&active);
++            for quad in quads {
++                let Some(key) = hd.key(quad) else { continue };
++                if let Some(texture) = hd.textures.get_mut(&key) {
++                    texture.last_used = self.frame;
++                } else if hd.pending.len() < HD_PENDING_LIMIT
++                    && !hd.unavailable.contains(&key.entry)
++                    && let Some(standard) = self.bytes[quad.texture]
++                    && hd.pending.insert(key)
++                {
++                    if hd
++                        .requests
++                        .send(HdRequest {
++                            key,
++                            standard,
++                            source: self.artwork_paths[quad.texture],
++                        })
++                        .is_err()
++                    {
++                        hd.pending.remove(&key);
++                        hd.unavailable.insert(key.entry);
++                    }
++                }
++            }
++        }
++        let used: HashSet<_> = quads
++            .iter()
++            .filter(|quad| {
++                !quad.thumbnail
++                    && self.hd_texture(quad).is_none()
++                    && quad.original.is_none()
++            })
++            .map(|quad| quad.texture)
++            .collect();
++        for &index in &used {
++            ensure!(
++                index < self.bytes.len(),
++                "Invalid artwork texture index {index}"
++            );
++            self.last_used[index] = self.frame;
++            if self.groups[index].is_some() {
++                continue;
++            }
++            let image = if index == super::TITLE_LETTERS_TEXTURE {
++                Cow::Borrowed(&crate::title_lettering::ATLAS.image)
++            } else if (super::TIMELINE_NAV_TEXTURE..super::TIMELINE_NAV_TEXTURE + 3)
++                .contains(&index)
++            {
++                Cow::Owned(crate::ui::timeline_navigation_texture(
++                    index - super::TIMELINE_NAV_TEXTURE,
++                ))
++            } else if (clannad_remake::credits::texture_start()
++                ..clannad_remake::credits::texture_start() + clannad_remake::credits::PHOTO_COUNT)
++                .contains(&index)
++            {
++                Cow::Owned(clannad_remake::credits::photo_image(
++                    index - clannad_remake::credits::texture_start(),
++                )?)
++            } else if let Some(bytes) = self.bytes[index] {
++                Cow::Owned(image::load_from_memory(bytes)?.to_rgba8())
++            } else {
++                Cow::Owned(image::RgbaImage::from_pixel(
++                    1,
++                    1,
++                    image::Rgba([255, 255, 255, 255]),
++                ))
++            };
++            // 场景色相指纹：只在首次上传时算一次，副屏纸色靠它取。
++            // 同一场剧情里重复进出的背景不会重新解码，也不会重算。
++            if let Some(path) = self.artwork_paths.get(index).copied().flatten()
++                && !path.is_empty()
++                && let Ok(mut tints) = scene_tints().lock()
++            {
++                let key = art_key(path);
++                if !key.is_empty() && !tints.contains_key(key) {
++                    let tint = tint_of(image.as_ref());
++                    eprintln!(
++                        "SCENE_TINT {} hue={:.1} lum={:.2} valid={}",
++                        key, tint.hue, tint.lum, tint.valid
++                    );
++                    tints.insert(key.to_owned(), tint);
++                }
++            }
++            self.groups[index] = Some(upload(device, queue, &self.layout, &self.sampler, &image));
++        }
++        let mut resident = self.groups.iter().filter(|g| g.is_some()).count();
++        let limit = 24.max(used.len());
++        if resident > limit {
++            let mut candidates: Vec<_> = self
++                .groups
++                .iter()
++                .enumerate()
++                .filter(|(i, g)| g.is_some() && !used.contains(i))
++                .map(|(i, _)| (self.last_used[i], i))
++                .collect();
++            candidates.sort_unstable();
++            for (_, index) in candidates {
++                self.groups[index] = None;
++                resident -= 1;
++                if resident <= limit {
++                    break;
++                }
++            }
++        }
++        Ok(true)
++    }
++    fn hd_texture(&self, quad: &Quad) -> Option<&HdTexture> {
++        let hd = self.hd.as_ref()?;
++        hd.textures.get(&hd.key(quad)?)
++    }
++    pub fn get(&self, quad: &Quad, presented: &mut Vec<PresentedArtwork>) -> &wgpu::BindGroup {
++        let hd = self.hd_texture(quad);
++        if (quad.tint[3] > 0. || quad.bottom_tint[3] > 0.)
++            && (!quad.thumbnail || self.thumbnails.ready(quad.texture))
++            && let Some(&Some(path)) = self.artwork_paths.get(quad.texture)
++        {
++            let variant = if quad.original.is_some()
++            {
++                "original"
++            } else {
++                match hd {
++                    Some(texture) if texture.scale == 4 => "4x",
++                    Some(_) => "1x-pack",
++                    None => "standard",
++                }
++            };
++            let artwork = PresentedArtwork { path, variant };
++            if !presented.contains(&artwork) {
++                presented.push(artwork);
++            }
++        }
++        if let Some(group) = quad.original.and_then(|k| self.originals.as_ref()?.get(k)) {
++            return group;
++        }
++        if quad.thumbnail {
++            return self.thumbnails.get(quad.texture);
++        }
++        hd.map(|texture| &texture.group).unwrap_or_else(|| {
++            self.groups[quad.texture]
++                .as_ref()
++                .expect("current frame texture uploaded")
++        })
++    }
++}
++
++fn upload(
++    device: &wgpu::Device,
++    queue: &wgpu::Queue,
++    layout: &wgpu::BindGroupLayout,
++    sampler: &wgpu::Sampler,
++    image: &RgbaImage,
++) -> wgpu::BindGroup {
++    let (width, height) = image.dimensions();
++    let texture = device.create_texture_with_data(
++        queue,
++        &wgpu::TextureDescriptor {
++            label: Some("current artwork"),
++            size: wgpu::Extent3d {
++                width,
++                height,
++                depth_or_array_layers: 1,
++            },
++            mip_level_count: 1,
++            sample_count: 1,
++            dimension: wgpu::TextureDimension::D2,
++            format: wgpu::TextureFormat::Rgba8UnormSrgb,
++            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++            view_formats: &[],
++        },
++        wgpu::util::TextureDataOrder::LayerMajor,
++        image.as_raw(),
++    );
++    let view = texture.create_view(&Default::default());
++    device.create_bind_group(&wgpu::BindGroupDescriptor {
++        label: Some("cached artwork"),
++        layout,
++        entries: &[
++            wgpu::BindGroupEntry {
++                binding: 0,
++                resource: wgpu::BindingResource::TextureView(&view),
++            },
++            wgpu::BindGroupEntry {
++                binding: 1,
++                resource: wgpu::BindingResource::Sampler(sampler),
++            },
++        ],
++    })
++}
+diff --git a/src/render/textures/originals.rs b/src/render/textures/originals.rs
+index c57182a..378463c 100644
+--- a/src/render/textures/originals.rs
++++ b/src/render/textures/originals.rs
+@@ -1,104 +1,117 @@
+-//! Keep provider I/O and G00 decompression off Android's rendering thread.
+-use super::{Key, Pack, Quad, upload};
+-use anyhow::Result;
+-use image::RgbaImage;
+-use std::{
+-    collections::{HashMap, HashSet},
+-    sync::{Arc, mpsc},
+-};
+-
+-pub(super) struct Cache {
+-    pub pack: Arc<Pack>,
+-    requests: mpsc::SyncSender<Key>,
+-    results: mpsc::Receiver<(Key, Result<RgbaImage>)>,
+-    pending: HashSet<Key>,
+-    resident: HashMap<Key, (wgpu::BindGroup, usize, u64)>,
+-}
+-impl Cache {
+-    pub fn new(pack: Arc<Pack>) -> Result<Self> {
+-        let (requests, work) = mpsc::sync_channel(2);
+-        let (completed, results) = mpsc::channel();
+-        let source = pack.clone();
+-        std::thread::Builder::new()
+-            .name("original-art".into())
+-            .spawn(move || {
+-                while let Ok(key) = work.recv() {
+-                    if completed.send((key, source.decode(key))).is_err() {
+-                        break;
+-                    }
+-                }
+-            })?;
+-        Ok(Self {
+-            pack,
+-            requests,
+-            results,
+-            pending: Default::default(),
+-            resident: Default::default(),
+-        })
+-    }
+-    pub fn get(&self, key: Key) -> Option<&wgpu::BindGroup> {
+-        self.resident.get(&key).map(|t| &t.0)
+-    }
+-    pub fn prepare(
+-        &mut self,
+-        device: &wgpu::Device,
+-        queue: &wgpu::Queue,
+-        layout: &wgpu::BindGroupLayout,
+-        sampler: &wgpu::Sampler,
+-        quads: &[Quad],
+-        frame: u64,
+-    ) -> Result<bool> {
+-        let active: HashSet<_> = quads.iter().filter_map(|q| q.original).collect();
+-        let mut ready = true;
+-        while let Ok((key, result)) = self.results.try_recv() {
+-            self.pending.remove(&key);
+-            if !active.contains(&key) {
+-                continue;
+-            }
+-            let image = result?;
+-            let limit = device.limits().max_texture_dimension_2d;
+-            anyhow::ensure!(
+-                image.width().max(image.height()) <= limit,
+-                "原图超过此设备的纹理尺寸上限"
+-            );
+-            self.resident.insert(
+-                key,
+-                (
+-                    upload(device, queue, layout, sampler, &image),
+-                    image.as_raw().len(),
+-                    frame,
+-                ),
+-            );
+-            // The next layout uses the exact dimensions learned by this decode.
+-            ready = false;
+-        }
+-        for &key in &active {
+-            if let Some(texture) = self.resident.get_mut(&key) {
+-                texture.2 = frame;
+-                continue;
+-            }
+-            ready = false;
+-            if self.pending.len() < 2 && !self.pending.contains(&key) {
+-                self.requests.try_send(key)?;
+-                self.pending.insert(key);
+-            }
+-        }
+-        let mut bytes: usize = self.resident.values().map(|t| t.1).sum();
+-        if bytes > 64 << 20 {
+-            let mut old: Vec<_> = self
+-                .resident
+-                .iter()
+-                .filter(|(k, _)| !active.contains(k))
+-                .map(|(&k, t)| (k, t.2))
+-                .collect();
+-            old.sort_unstable_by_key(|t| t.1);
+-            for (key, _) in old {
+-                bytes -= self.resident.remove(&key).unwrap().1;
+-                if bytes <= 64 << 20 {
+-                    break;
+-                }
+-            }
+-        }
+-        Ok(ready)
+-    }
+-}
++//! Keep provider I/O and G00 decompression off Android's rendering thread.
++use super::{Key, Pack, Quad, upload};
++use anyhow::Result;
++use image::RgbaImage;
++use std::{
++    collections::{HashMap, HashSet},
++    sync::{Arc, mpsc},
++};
++
++pub(super) struct Cache {
++    pub pack: Arc<Pack>,
++    requests: mpsc::SyncSender<Key>,
++    results: mpsc::Receiver<(Key, Result<RgbaImage>)>,
++    pending: HashSet<Key>,
++    resident: HashMap<Key, (wgpu::BindGroup, usize, u64)>,
++}
++impl Cache {
++    pub fn new(pack: Arc<Pack>) -> Result<Self> {
++        let (requests, work) = mpsc::sync_channel(2);
++        let (completed, results) = mpsc::channel();
++        let source = pack.clone();
++        std::thread::Builder::new()
++            .name("original-art".into())
++            .spawn(move || {
++                while let Ok(key) = work.recv() {
++                    if completed.send((key, source.decode(key))).is_err() {
++                        break;
++                    }
++                }
++            })?;
++        Ok(Self {
++            pack,
++            requests,
++            results,
++            pending: Default::default(),
++            resident: Default::default(),
++        })
++    }
++    pub fn get(&self, key: Key) -> Option<&wgpu::BindGroup> {
++        self.resident.get(&key).map(|t| &t.0)
++    }
++    pub fn prepare(
++        &mut self,
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        layout: &wgpu::BindGroupLayout,
++        sampler: &wgpu::Sampler,
++        quads: &[Quad],
++        frame: u64,
++    ) -> Result<bool> {
++        let active: HashSet<_> = quads.iter().filter_map(|q| q.original).collect();
++        let mut ready = true;
++        while let Ok((key, result)) = self.results.try_recv() {
++            self.pending.remove(&key);
++            if !active.contains(&key) {
++                continue;
++            }
++            let image = result?;
++            // 原版素材模式下，背景从 G00 解出来，不经过 HD 也不经过 `used`
++            // 循环——色相指纹只能在这里算一次。
++            if let Some(name) = self.pack.name_of(key)
++                && let Ok(mut tints) = super::scene_tints().lock()
++                && !tints.contains_key(&name)
++            {
++                let tint = super::tint_of(&image);
++                eprintln!(
++                    "SCENE_TINT {name} hue={:.1} lum={:.2} valid={}",
++                    tint.hue, tint.lum, tint.valid
++                );
++                tints.insert(name, tint);
++            }
++            let limit = device.limits().max_texture_dimension_2d;
++            anyhow::ensure!(
++                image.width().max(image.height()) <= limit,
++                "原图超过此设备的纹理尺寸上限"
++            );
++            self.resident.insert(
++                key,
++                (
++                    upload(device, queue, layout, sampler, &image),
++                    image.as_raw().len(),
++                    frame,
++                ),
++            );
++            // The next layout uses the exact dimensions learned by this decode.
++            ready = false;
++        }
++        for &key in &active {
++            if let Some(texture) = self.resident.get_mut(&key) {
++                texture.2 = frame;
++                continue;
++            }
++            ready = false;
++            if self.pending.len() < 2 && !self.pending.contains(&key) {
++                self.requests.try_send(key)?;
++                self.pending.insert(key);
++            }
++        }
++        let mut bytes: usize = self.resident.values().map(|t| t.1).sum();
++        if bytes > 64 << 20 {
++            let mut old: Vec<_> = self
++                .resident
++                .iter()
++                .filter(|(k, _)| !active.contains(k))
++                .map(|(&k, t)| (k, t.2))
++                .collect();
++            old.sort_unstable_by_key(|t| t.1);
++            for (key, _) in old {
++                bytes -= self.resident.remove(&key).unwrap().1;
++                if bytes <= 64 << 20 {
++                    break;
++                }
++            }
++        }
++        Ok(ready)
++    }
++}
 diff --git a/src/runtime.rs b/src/runtime.rs
-index a205785..fffdfe4 100644
+index a205785..7945f54 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
 @@ -106,6 +106,9 @@ struct App {
@@ -1207,7 +4094,7 @@ index a205785..fffdfe4 100644
                  if let Some(renderer) = &mut self.renderer {
                      let ime_rect = self.ui.text_search_rect().map(|[x, y, w, h]| {
                          let (scale, ox, oy) = renderer.geometry(ignore_safe_area);
-@@ -592,6 +637,53 @@ impl ApplicationHandler for App {
+@@ -592,6 +637,68 @@ impl ApplicationHandler for App {
      }
  }
  impl App {
@@ -1250,8 +4137,23 @@ index a205785..fffdfe4 100644
 +                Cmd::Choose(_) => continue,
 +                Cmd::ToggleAuto => Action::Auto,
 +                Cmd::ToggleSkip => Action::Skip,
++                Cmd::Replay => Action::Replay,
++                // 下屏在面板态只留一个「返回」：上屏开着存档/设置，玩家
++                // 总不能为了退出来再去摸机器上的实体键。
++                Cmd::Back => Action::Back,
++                Cmd::Theme(theme) => {
++                    if self.ui.settings.subscreen_theme != theme {
++                        self.ui.settings.subscreen_theme = theme;
++                        self.ui.save_settings();
++                        // 下屏下个 tick 就会拿到新主题；这里唤醒一次，
++                        // 不用等下一次剧情推进或 20 Hz 的例行推送。
++                    }
++                    continue;
++                }
 +                Cmd::Open(Target::History) => Action::Open(View::History),
 +                Cmd::Open(Target::Pause) => Action::Open(View::Pause),
++                Cmd::Open(Target::Save) => Action::Open(View::Save),
++                Cmd::Open(Target::Load) => Action::Open(View::Load),
 +            };
 +            let signal = self.ui.perform(action);
 +            self.signal(signal, events);
@@ -1261,7 +4163,7 @@ index a205785..fffdfe4 100644
      #[cfg(target_os = "android")]
      fn android_back(&mut self, events: &ActiveEventLoop) {
          if !self.original_audio.ready {return;}
-@@ -715,6 +807,31 @@ impl App {
+@@ -715,6 +822,31 @@ impl App {
      fn android_touch(&mut self, touch: winit::event::Touch, events: &ActiveEventLoop) {
          use crate::touch::{Area, Phase};
          use winit::event::TouchPhase;
@@ -1293,10 +4195,24 @@ index a205785..fffdfe4 100644
          let Some(renderer) = self.renderer.as_ref() else {
              return;
          };
-@@ -853,6 +970,22 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
+@@ -853,6 +985,36 @@ extern "system" fn Java_org_springhill_clannadremake_GameActivity_requestExit(
      }
  }
  
++/// 副屏就绪回报。Java 侧在 `Presentation` 真正显示、并且 `PanelView` 画出过
++/// 一帧之后才置 true；停挂、切后台、窗口被撤掉时立刻置 false。
++/// 上屏靠它决定要不要把对白框让出去——**单屏机永远收不到 true**，
++/// 所以上屏必须保持原样。
++#[cfg(target_os = "android")]
++#[unsafe(no_mangle)]
++extern "system" fn Java_org_springhill_clannadremake_GameActivity_subscreenReady(
++    _env: jni::JNIEnv,
++    _class: jni::objects::JClass,
++    ready: jni::sys::jboolean,
++) {
++    crate::dualscreen::android::set_ready(ready != 0);
++}
++
 +/// 副屏点击的入口。运行在 Java UI 线程，只做解析和入队，
 +/// 真正的状态推进留给事件循环线程，避免跨线程碰 `Ui`。
 +#[cfg(target_os = "android")]
@@ -1316,7 +4232,7 @@ index a205785..fffdfe4 100644
  // Android synchronously waits for lifecycle acknowledgements. Keep polling while
  // the 100k-node story and direction indexes are being prepared on a worker.
  #[cfg(target_os = "android")]
-@@ -894,6 +1027,7 @@ impl ApplicationHandler for AndroidStartup {
+@@ -894,6 +1056,7 @@ impl ApplicationHandler for AndroidStartup {
              if BACK_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
                  game.android_back(events);
              }
@@ -1324,7 +4240,7 @@ index a205785..fffdfe4 100644
              if let Some(renderer) = &game.renderer { renderer.window.request_redraw(); }
              return;
          }
-@@ -975,3 +1109,96 @@ fn android_main(app: android_activity::AndroidApp) {
+@@ -975,3 +1138,96 @@ fn android_main(app: android_activity::AndroidApp) {
          eprintln!("CLANNAD startup: {error:#}");
      }
  }
@@ -1421,8 +4337,74 @@ index a205785..fffdfe4 100644
 +        }
 +    }
 +}
+diff --git a/src/settings.rs b/src/settings.rs
+index 7805821..a1b1174 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -4,6 +4,40 @@ use anyhow::{Context, Result};
+ use serde::{Deserialize, Serialize};
+ use std::{collections::BTreeSet, fs, io::Write, path::Path};
+ 
++/// 副屏纸面的取色方式。
++///
++/// <p>只影响下屏那层纸，不动上屏演出一根线。`Auto` 从当前场景的主色相里取
++/// 一点点染上去——明度和对比度都锁死，所以「染色」不会把纸变成糖纸；
++/// `Classic` 是本体那张雾蓝卡片的颜色，色弱或单纯不喜欢动态色时用它；
++/// `Night` 是深色页，正文反色，留给玩家自己选。
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum SubscreenTheme {
++    #[default]
++    Auto,
++    Classic,
++    Night,
++}
++
++impl SubscreenTheme {
++    /// 顶栏那个小色块点一下走到的下一个。顺序固定，玩家按两下就能回到原处。
++    pub fn next(self) -> Self {
++        match self {
++            Self::Auto => Self::Classic,
++            Self::Classic => Self::Night,
++            Self::Night => Self::Auto,
++        }
++    }
++
++    pub fn key(self) -> &'static str {
++        match self {
++            Self::Auto => "auto",
++            Self::Classic => "classic",
++            Self::Night => "night",
++        }
++    }
++}
++
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ #[serde(default)]
+ pub struct Settings {
+@@ -18,6 +52,11 @@ pub struct Settings {
+     pub no_window_animation: bool,
+     pub window_opacity: f32,
+     pub show_date: bool,
++    /// 掌机双屏：副屏接管阅读（对白、选项、工具栏）时，上屏只留演出。
++    /// 副屏没挂上、或这里关掉，上屏照旧画完整的对白框——单屏机永远走这条。
++    pub subscreen_reader: bool,
++    /// 副屏纸面的取色方式，见 [`SubscreenTheme`]。
++    pub subscreen_theme: SubscreenTheme,
+     pub skip_unread: bool,
+     pub wheel_advance: bool,
+     pub bindings: crate::bindings::Bindings,
+@@ -41,6 +80,8 @@ impl Default for Settings {
+             no_window_animation: false,
+             window_opacity: 0.86,
+             show_date: true,
++            subscreen_reader: true,
++            subscreen_theme: SubscreenTheme::Auto,
+             skip_unread: false,
+             wheel_advance: true,
+             bindings: Default::default(),
 diff --git a/src/ui.rs b/src/ui.rs
-index 00cc3a4..649741e 100644
+index 00cc3a4..fe1127c 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -25,6 +25,7 @@ mod extras;
@@ -1433,21 +4415,61 @@ index 00cc3a4..649741e 100644
  mod fonts;
  mod history;
  mod menu;
+@@ -1183,6 +1184,15 @@ impl Ui {
+         self.view == View::Play && !self.menu.closing()
+     }
+ 
++    /// 上屏要不要把阅读界面让给副屏。
++    ///
++    /// 两个条件缺一不可：玩家没关掉这个偏好，且副屏**确实已经画出过内容**。
++    /// 只判断「有没有副屏」是很危险的——`Presentation.show()` 不抛异常也可能
++    /// 根本不可见，那时上屏已经关了文字，玩家就什么都看不到。
++    pub fn subscreen_reading(&self) -> bool {
++        self.settings.subscreen_reader && crate::dualscreen::ready()
++    }
++
+     #[cfg(target_os = "android")]
+     pub fn defer_dialogue_touch_press(&self) -> bool {
+         self.view == View::Play
+@@ -1788,6 +1798,9 @@ impl Ui {
+             if self.view == View::Play
+                 && !self.menu.closing()
+                 && !self.hidden
++                // 副屏已就绪时，整块阅读界面（灰蓝带、角色名、正文、◇、九个工具键）
++                // 都归副屏，上屏只在副屏失效时负责兜底。
++                && !self.subscreen_reading()
+                 && self.director.state.window.opacity(self.director.now_ms) > 0.
+             {
+                 let quad_start = f.quads.len();
+@@ -2041,7 +2054,8 @@ impl Ui {
+                 }
+             }
+         }
+-        if !self.menu.closing() {
++        // 选项同理：副屏接管后由副屏画，两屏同时显示会让玩家以为要各选一次。
++        if !self.menu.closing() && !self.subscreen_reading() {
+             self.draw_choices(&mut f);
+         }
+         if self.view == View::Play
 diff --git a/src/ui/dualscreen.rs b/src/ui/dualscreen.rs
 new file mode 100644
-index 0000000..dd843d6
+index 0000000..3e8a771
 --- /dev/null
 +++ b/src/ui/dualscreen.rs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,196 @@
 +//! 把 `Ui` 的内部状态压成一份副屏能独立绘制的快照。
 +//!
 +//! 不复用 `frame()`：`Frame` 是喂给 wgpu 的绘制列表（坐标 + 颜色），
 +//! 副屏要的是「文本 + 进度」，抽象层级不同，硬转只会把渲染细节漏到副屏。
 +
 +use super::{Ui, View};
-+use crate::dualscreen::{Mode, Panel};
++use crate::dualscreen::{HistoryLine, Mode, Panel};
 +use crate::fonts::FontTarget;
 +use unicode_segmentation::UnicodeSegmentation;
++
++/// 下屏历史列表一次推多少条。面板高 960px 时一屏约 7 条，
++/// 十六条足够往回翻两屏；再多只是把跨 JNI 的字符串翻倍。
++const HISTORY_LINES: usize = 16;
 +
 +impl Ui {
 +    pub(crate) fn dualscreen_panel(&self) -> Panel {
@@ -1460,13 +4482,20 @@ index 0000000..dd843d6
 +            View::Play => Mode::Choice,
 +            _ => Mode::Menu,
 +        };
++        let tint = self.stage_tint();
++        // 主题与色相在**所有**模式都要带上：标题、面板、甚至读盘期，
++        // 下屏都该保持同一张纸，不能因为切了个 View 就闪回默认蓝。
++        let mut panel = Panel {
++            mode,
++            theme: self.settings.subscreen_theme.key().to_owned(),
++            hue: tint.map(|tint| tint.hue),
++            luminance: tint.map(|tint| tint.lum),
++            skipping: self.skipping,
++            automatic: self.automatic,
++            ..Panel::default()
++        };
 +        if !mode.is_story() {
-+            return Panel {
-+                mode,
-+                skipping: self.skipping,
-+                automatic: self.automatic,
-+                ..Panel::default()
-+            };
++            return panel;
 +        }
 +        let text = self.resolve_node_names(
 +            node,
@@ -1484,38 +4513,144 @@ index 0000000..dd843d6
 +            // 与 `frame()` 里的可见字数同源，副屏不会比上屏多露出一个字。
 +            ((self.message_seconds() * self.speed) as usize).min(total)
 +        };
-+        Panel {
-+            mode,
-+            speaker: self.dialogue_speaker(node),
-+            text,
-+            reveal,
-+            total,
-+            choices: options
-+                .iter()
-+                .map(|option| {
-+                    let suffix = option.level_suffix(&self.director.state.flags);
-+                    let japanese_text = self
-+                        .engine
-+                        .japanese_choice(option.text_id)
-+                        .unwrap_or(option.text.as_str());
-+                    let base = if japanese {
-+                        japanese_text
-+                    } else {
-+                        option.text.as_str()
-+                    };
-+                    self.resolve_node_names(node, &format!("{base}{suffix}"), japanese)
-+                })
-+                .collect(),
-+            selected: self.choices.focused(self.cursor),
-+            date: if self.settings.show_date && self.director.state.date_visible() {
-+                self.director.state.date.clone()
-+            } else {
-+                String::new()
-+            },
-+            line: node.id.clone(),
-+            skipping: self.skipping,
-+            automatic: self.automatic,
++        // 副语言原句：`Node::japanese()` 在没有日文源时回落到正文，
++        // 推过去会让副屏把中文当「日文副文本」再画一遍，所以比对后丢弃。
++        let secondary = if japanese || node.japanese() == node.text {
++            String::new()
++        } else {
++            self.resolve_node_names(node, node.japanese(), true)
++        };
++        let date = if self.settings.show_date && self.director.state.date_visible() {
++            self.director.state.date.clone()
++        } else {
++            String::new()
++        };
++        // 上游把日期和章节塞在同一串里（`4月24日 · 第十一章`、
++        // `After Story · 六月的故事`）；副屏顶栏要左右两栏，在这里拆开。
++        let (date, chapter) = split_date(&date);
++        panel.speaker = self.dialogue_speaker(node);
++        panel.text = text;
++        panel.reveal = reveal;
++        panel.total = total;
++        panel.choices = options
++            .iter()
++            .map(|option| {
++                let suffix = option.level_suffix(&self.director.state.flags);
++                let japanese_text = self
++                    .engine
++                    .japanese_choice(option.text_id)
++                    .unwrap_or(option.text.as_str());
++                let base = if japanese {
++                    japanese_text
++                } else {
++                    option.text.as_str()
++                };
++                self.resolve_node_names(node, &format!("{base}{suffix}"), japanese)
++            })
++            .collect();
++        panel.selected = self.choices.focused(self.cursor);
++        panel.date = date;
++        panel.chapter = chapter;
++        panel.previous = self.previous_line();
++        panel.japanese = secondary;
++        panel.line = node.id.clone();
++        panel.history = self.history_lines();
++        panel
++    }
++
++    /// 当前背景的主色相与平均亮度。
++    ///
++    /// 指纹在贴图首次上传时由渲染层顺带算好，这里只是查一次表——不读图、
++    /// 不解码、没有每帧成本。查不到（还没画过这张背景）就返回 `None`，
++    /// 下屏沿用上一帧的颜色，不闪。
++    ///
++    /// 真正在屏上的是 `state.resource`；`effects.background_name` 只在转场
++    /// 期间指向目标图，作为兜底，免得淡入淡出时下屏一直不变色。
++    fn stage_tint(&self) -> Option<crate::render::textures::SceneTint> {
++        let resource = self.director.state.resource.as_str();
++        {
++            // 每个场景只报一次：排查「纸为什么没变色」时，先看资源名对不对、
++            // 再看指纹表里有没有它。
++            static SEEN: std::sync::OnceLock<
++                std::sync::Mutex<std::collections::HashSet<String>>,
++            > = std::sync::OnceLock::new();
++            if let Ok(mut seen) = SEEN
++                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
++                .lock()
++                && !resource.is_empty()
++                && seen.insert(resource.to_owned())
++            {
++                eprintln!(
++                    "SCENE_RESOURCE {} tint={}",
++                    resource,
++                    resource_tint(resource).is_some()
++                );
++            }
 +        }
++        if let Some(tint) = resource_tint(resource) {
++            return Some(tint);
++        }
++        self.director
++            .state
++            .effects
++            .background_name
++            .as_deref()
++            .and_then(resource_tint)
++    }
++
++    /// 上一句，格式 `说话人｜正文`。空表示本场还没说过话。
++    ///
++    /// 直接取引擎历史的最后一条——那是**当前这句之前**的那句，
++    /// 不用自己维护环形缓冲，回滚、回溯之后也自动对齐。
++    fn previous_line(&self) -> String {
++        let Some(node) = self.engine.history_nodes().last() else {
++            return String::new();
++        };
++        let text = self.resolve_node_names(node, &node.text, false);
++        if text.is_empty() {
++            return String::new();
++        }
++        let speaker = self.resolve_node_names(node, &node.speaker, false);
++        if speaker.is_empty() {
++            text
++        } else {
++            format!("{speaker}｜{text}")
++        }
++    }
++
++    /// 历史列表，**最新的在最前**，最多 [`HISTORY_LINES`] 条。
++    ///
++    /// 复用引擎自己的历史：回滚、回溯、读档之后自动对齐，不需要另存一份。
++    fn history_lines(&self) -> Vec<HistoryLine> {
++        let mut lines = Vec::new();
++        for node in self.engine.history_nodes().rev().take(HISTORY_LINES) {
++            let text = self.resolve_node_names(node, &node.text, false);
++            if text.is_empty() {
++                continue;
++            }
++            lines.push(HistoryLine {
++                who: self.resolve_node_names(node, &node.speaker, false),
++                text,
++            });
++        }
++        lines
++    }
++}
++
++/// 资源名 → 色相指纹。`CURRENT`、空串、以及影片之类的非静态图直接跳过。
++fn resource_tint(name: &str) -> Option<crate::render::textures::SceneTint> {
++    if name.is_empty() || name.eq_ignore_ascii_case("CURRENT") {
++        return None;
++    }
++    crate::render::textures::scene_tint(name)
++}
++
++/// 日期串拆成「左日期 / 右章节」。拆不出来就把整串放左边，章节留空——
++/// 副屏宁可少一栏，也不能像原型那样写死一个「学园篇」。
++pub(crate) fn split_date(value: &str) -> (String, String) {
++    match value.split_once('·') {
++        Some((left, right)) => (left.trim().to_owned(), right.trim().to_owned()),
++        None => (value.trim().to_owned(), String::new()),
 +    }
 +}
 diff --git a/tools/materialize_symlinks.py b/tools/materialize_symlinks.py

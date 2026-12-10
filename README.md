@@ -78,7 +78,7 @@
 
 ## 补丁做了什么
 
-[`patch/dualscreen.patch`](patch/dualscreen.patch) — 17 个文件，外加
+[`patch/dualscreen.patch`](patch/dualscreen.patch) — 23 个文件，外加
 [`patch/winit-0.30.13-dpad.patch`](patch/winit-0.30.13-dpad.patch) 一个 33 行的 winit 改动：
 
 | 文件 | 作用 |
@@ -89,8 +89,14 @@
 | `src/runtime.rs` | 20 Hz 推送面板、指令 drain、摇杆/十字键 `pad_command`、手柄键翻译、`subscreenCommand` JNI 入口 |
 | `src/bindings.rs` | 修上游缺陷：Android 的 Enter 是 `Character("\n")`，原逻辑把它滤掉 |
 | `src/lib.rs` | 挂 `alog` 模块 |
-| `packaging/android/Subscreen.java` | 新增。`Presentation` + `PanelView`（纯代码建 View），选项卡片三档配色 |
-| `packaging/android/GameActivity.java` | 挂载/销毁副屏、`updateSubscreen`、生命周期收放 |
+| `src/settings.rs` | `subscreen_reader` 开关 + `SubscreenTheme`（自动 / 固定雾蓝 / 夜间），随 `settings.json` 持久化 |
+| `src/ui.rs` | `subscreen_reading()` 门禁：副屏真画出过一帧才隐藏上屏的对白、选项与九键 |
+| `src/render/textures.rs` | 场景色相指纹：贴图首次上传时算一次（64×36 采样），按资源名缓存，之后零成本 |
+| `src/render/textures/originals.rs` | 原版 G00 素材走的是另一条解码路径，指纹在这里补算 |
+| `src/render/hd_art.rs` | `path()` 从 `cfg(debug_assertions)` 放开——生产包也要靠它反查资源名 |
+| `src/render/original_art.rs` | `name_of()`：把 `Key { file, cut, face }` 换回 `BG001` 这种资源名 |
+| `packaging/android/Subscreen.java` | 新增。`Presentation` + `PanelView`（纯代码建 View）：纸页版式、五项底栏、选项卡片、历史浮层、动态取色 |
+| `packaging/android/GameActivity.java` | 挂载/销毁副屏、`updateSubscreen`、`subscreenReady`、生命周期收放 |
 | `build.rs` | `strip_prefix` 剥 `\\?\` 前缀（否则「原版音频不得进包」检查静默失效） |
 | `packaging/android/build.py` | Windows 主机适配：`.cmd`/`.bat` 调用、预编译 helper 复用 |
 | `packaging/android/assets.py` | WebP 编码 Pillow 回退 |
@@ -100,6 +106,34 @@
 
 设计取向：副屏**什么都不做**——不参与剧情推进、不持有游戏状态，只把 Rust 每帧推来的一份 JSON 画出来，
 再把点击翻成语义指令送回去。副屏挂了不影响上屏。
+
+## 下屏阅读层：纸页、动态配色、历史
+
+版式按掌机真实像素排，不按网页示意缩放：顶栏 / 一张抬起的纸 / 底栏三段，
+所有尺寸从 `min(宽, 高) / 480` 推出，1280×960 上 `1u = 2px`。正文 46px 宋体、日文副行 32px、
+上一句 28px，全部落在纸内。
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+| 上屏让位 | `Presentation.show()` **不算**挂上，要 `PanelView` 真画出第一帧才回传 `ready` | 有机型 `show()` 不抛异常但副屏不亮；只看「有没有副屏」就关字，玩家会失明 |
+| 纸面底色 | 只取场景**色相**，饱和度锁 0.10、明度锁 0.91 | 直接拿画面平均色会翻车：黄昏场把纸染成橙、绿色走廊把下屏变成绿卡片，立刻不像纸 |
+| 正文颜色 | 按对比度**反解**，正文 ≥8:1、次文字 ≥5:1 | 换任何色相都不会掉到可读性下限以下 |
+| 色相来源 | 64×36 采样 → 取最浓的 20% 像素做圆周加权平均 | 直方图峰值会被大面积的蓝天吃掉；平均才像这张图的整体氛围，只取前两成则不会被灰路面拉平 |
+| 换色过渡 | 420ms，只混纸与底栏 | 切场景时背景在淡入，纸「啪」一下跳色更显眼 |
+| 面板态 | 冻结上一帧 + 62% 遮罩 + 底栏只剩「返回」 | 上屏开着存档/设置时，下屏五个入口按下去全是陷阱 |
+| 历史 | 下屏自绘浮层，16 条、可滚动，上屏继续演 | 双屏的意义就是「上面演、下面翻」；只读，不跳转 |
+| 主题 | 顶栏右上角一个圆点，点一下循环 自动 → 固定雾蓝 → 夜间 | 圆点里填的就是当前场景色相，既当图标又当色样；不想放在设置页里翻三层菜单 |
+
+实测色相与纸底（Retroid Pocket Duo Lite Plus / Android 16，副屏 1280×960）：
+
+| 场景 | 主色相 | 纸底 |
+|---|---|---|
+| 绿树蓝天上学路 | 104.9° | `#E6EAE5` |
+| 同一路（下一段） | 111.5° | `#E6EAE5` |
+| 黄昏放学路 | 26–32° | `#EAE7E5` |
+| 雪景独白（低饱和） | 算不出 → 回落本体蓝 214° | `#E5E7EA` |
+
+正文一律近中性（饱和度 0.06），纸染色、字不变色——否则就成了「绿纸绿笔」。
 
 ## 复现
 
@@ -152,12 +186,22 @@ python packaging/android/build.py --debug-key
   必须比对 `classes.dex` 的 size/sha1 或 `.so` 内的字符串
 - `input` 的 `-d` 在 **command 之前**：`input -d 2 tap x y`，放后面报 `Invalid arguments`
 - 诊断日志用 `Log.e`：这台 ROM 会把 app 的 `Log.i` / `Log.d` 一起吞掉
+- **Rust 的 `eprintln!` 在安卓上完全不可见**：stdout/stderr 不接 logcat。想取证只能走 Java 的 `Log.e`
+  或 `alog`。排查色相指纹时绕了一大圈，最后靠 Java 侧打「收到的 hue」才定位
+- 背景图有**三条互斥的贴图路径**：HD 包、内置 `assets/art`、原版 G00。指纹要三条都算，
+  少一条就会出现「某些场景变、某些不变」
+- 构建产物总字节数会因 zip 对齐而**巧合相同**（本轮连续三次都是 `2,372,237,521`），
+  判断有没有打进去要 `grep` dex 里的方法名（如 `blendChrome`）
 
 ## 待办
 
-- 十字键（`Named(ArrowDown/Right)`）目前不推进 —— `Advance` 默认只绑 `Enter/MouseLeft/WheelDown`。
-  摇杆已覆盖同一需求，要走十字键需要另加映射（注意别和设置页的方向键滚动冲突）
-- 副屏纵向留白偏多：正文贴底部、说话人在左上，1280×960 的上半屏基本空着。属于观感问题，未动
+- **单屏回退没有实测**：手上只有一台双屏机。代码路径是 `ready()` 恒 false、走上屏原样绘制，
+  但这仍是推断。要验需要一台单屏安卓机
+- **超长文本滚动未在真机触发**：CLANNAD 单句极短（实测最长 34 字），缩到 15u 仍放不下才会出现滚动条。
+  逻辑已写（拖动优先于点击、换句复位），但没有真实用例
+- **历史列表只读**：跳转到某一句要跨上游 `View::History` 的 rewind 动画（`begin_history_jump` 要求
+  `view == History`、`history.rows` 已构建），留到下一版
+- 场景色相在**转场期间**可能短暂沿用上一张图；影片、特效期也一样。影响是多几百毫秒的旧纸色
 
 ## 原版资源要求（实测）
 
